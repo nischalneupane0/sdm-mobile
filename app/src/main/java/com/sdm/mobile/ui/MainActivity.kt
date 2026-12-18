@@ -175,6 +175,7 @@ private fun SdmMainScreen() {
     var filterTab by remember { mutableIntStateOf(0) }
     var showStorageSettings by remember { mutableStateOf(false) }
     var showPlayerPicker by remember { mutableStateOf(false) }
+    var showClearLoginsConfirm by remember { mutableStateOf(false) }
     var showMoreMenu by remember { mutableStateOf(false) }
     var renameTarget by remember { mutableStateOf<DownloadTask?>(null) }
     var renameText by remember { mutableStateOf("") }
@@ -830,10 +831,7 @@ private fun SdmMainScreen() {
                             )
                             if (savedCookieSites.isNotEmpty()) {
                                 OutlinedButton(
-                                    onClick = {
-                                        CookieStore.clearAll(context)
-                                        Toast.makeText(context, "All saved logins cleared", Toast.LENGTH_SHORT).show()
-                                    },
+                                    onClick = { showClearLoginsConfirm = true },
                                     modifier = Modifier.fillMaxWidth()
                                 ) {
                                     Text("Clear Saved Logins", color = SdmError)
@@ -964,6 +962,40 @@ private fun SdmMainScreen() {
             confirmButton = {
                 TextButton(onClick = { showPlayerPicker = false }) {
                     Text("Close", color = SdmDim)
+                }
+            }
+        )
+    }
+
+    if (showClearLoginsConfirm) {
+        AlertDialog(
+            onDismissRequest = { showClearLoginsConfirm = false },
+            containerColor = SdmSurface,
+            title = {
+                Text("Clear Saved Logins?", color = SdmText, fontWeight = FontWeight.Bold)
+            },
+            text = {
+                Text(
+                    text = "This will remove all locally saved site cookies (${savedCookieSites.joinToString(", ")}). You will need to sign in again if a site asks for cookies.",
+                    color = SdmDim,
+                    fontSize = 13.sp
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        CookieStore.clearAll(context)
+                        showClearLoginsConfirm = false
+                        Toast.makeText(context, "All saved logins cleared", Toast.LENGTH_SHORT).show()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = SdmError)
+                ) {
+                    Text("Clear")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearLoginsConfirm = false }) {
+                    Text("Cancel", color = SdmDim)
                 }
             }
         )
