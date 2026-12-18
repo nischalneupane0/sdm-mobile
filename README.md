@@ -1,6 +1,12 @@
 # SDM Mobile (Smart Download Manager for Android)
 
+[![Latest Release](https://img.shields.io/github/v/release/nischalneupane0/sdm-mobile?label=Download%20APK&color=3584e4&style=for-the-badge)](https://github.com/nischalneupane0/sdm-mobile/releases/latest)
+
 A fast, privacy-first **Kotlin + Jetpack Compose** Android download manager modeled after [SDM Desktop](https://github.com/nischalneupane0/sdm). Download **videos, playlists, music, apps (APKs), archives, PDFs, and embedded webpage videos** at full bandwidth straight from Android's Share Sheet or by pasting any link.
+
+## Download
+
+- **Latest Android APK**: [Download from GitHub Releases](https://github.com/nischalneupane0/sdm-mobile/releases/latest) (`sdm-mobile-v*.apk` + `SHA256SUMS`)
 
 ## Features
 
