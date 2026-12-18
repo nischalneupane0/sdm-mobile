@@ -1,0 +1,182 @@
+package com.sdm.mobile.ui
+
+import android.content.Intent
+import android.os.Bundle
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.core.content.pm.ShortcutManagerCompat
+import com.sdm.mobile.SdmApp
+import com.sdm.mobile.download.DownloadService
+import com.sdm.mobile.extract.VideoExtractor
+import com.sdm.mobile.model.DownloadTask
+import com.sdm.mobile.model.VideoInfo
+import com.sdm.mobile.ui.theme.SdmTheme
+
+/**
+ * Transparent floating sheet triggered when the user taps "Share -> Download with SDM"
+ * in Facebook, Instagram, WhatsApp, YouTube, TikTok, Chrome, etc.
+ */
+class ShareActivity : ComponentActivity() {
+
+    private var currentUrlState by mutableStateOf<String?>(null)
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        val initialUrl = extractFromIntent(intent)
+        if (initialUrl == null) {
+            Toast.makeText(this, "No downloadable video link found", Toast.LENGTH_SHORT).show()
+            finish()
+            return
+        }
+        currentUrlState = initialUrl
+
+        // Boost SDM's ranking in Android's Share Sheet every time the user shares to it
+        runCatching { ShortcutManagerCompat.reportShortcutUsed(this, SdmApp.SHARE_SHORTCUT_ID) }
+
+        setContent {
+            SdmTheme {
+                val url = currentUrlState ?: return@SdmTheme
+                var loading by remember { mutableStateOf(true) }
+                var error by remember { mutableStateOf<String?>(null) }
+                var info by remember { mutableStateOf<VideoInfo?>(null) }
+                var retryNonce by remember { mutableIntStateOf(0) }
+                var forcePlaylist by remember(url) { mutableStateOf(false) }
+
+                val loginLauncher = rememberLauncherForActivityResult(
+                    ActivityResultContracts.StartActivityForResult()
+                ) {
+                    retryNonce++
+                }
+
+                LaunchedEffect(url, retryNonce, forcePlaylist) {
+                    loading = true
+                    error = null
+                    VideoExtractor.inspect(url, forcePlaylist = forcePlaylist)
+                        .onSuccess {
+                            info = it
+                            loading = false
+                        }
+                        .onFailure {
+                            error = it.message ?: "Failed to inspect video"
+                            loading = false
+                        }
+                }
+
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClick = { finish() }
+                        ),
+                    contentAlignment = Alignment.BottomCenter
+                ) {
+                    Box(
+                        modifier = Modifier.clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClick = {}
+                        )
+                    ) {
+                        QualityPickerCard(
+                            url = url,
+                            loading = loading,
+                            error = error,
+                            videoInfo = info,
+                            onRetry = { retryNonce++ },
+                            onSignIn = {
+                                loginLauncher.launch(CookieLoginActivity.createIntent(this@ShareActivity, url))
+                            },
+                            onOpenBrowser = {
+                                startActivity(WebSnifferActivity.createIntent(this@ShareActivity, url))
+                                finish()
+                            },
+                            onLoadPlaylist = { forcePlaylist = true },
+                            onDismiss = { finish() },
+                            onDownloadPlaylist = { video, entries, quality ->
+                                val batch = entries.map { entry ->
+                                    DownloadTask(
+                                        url = entry.url,
+                                        title = entry.title,
+                                        extractor = video.extractor,
+                                        thumbnailUrl = entry.thumbnailUrl,
+                                        qualityLabel = quality.label,
+                                        formatSelector = quality.formatSelector,
+                                        isAudioOnly = quality.isAudioOnly,
+                                        customFileName = entry.title,
+                                        mimeType = if (quality.isAudioOnly) "audio/mpeg" else "video/mp4"
+                                    )
+                                }
+                                DownloadService.enqueueBatch(this@ShareActivity, batch)
+                                Toast.makeText(
+                                    this@ShareActivity,
+                                    "Queued ${batch.size} playlist videos…",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                                finish()
+                            },
+                            onDownload = { video, quality, chosenName ->
+                                val task = DownloadTask(
+                                    url = quality.directUrl ?: video.url,
+                                    title = chosenName,
+                                    extractor = video.extractor,
+                                    thumbnailUrl = video.thumbnailUrl,
+                                    qualityLabel = quality.label,
+                                    formatSelector = quality.formatSelector,
+                                    isAudioOnly = quality.isAudioOnly,
+                                    isDirectFile = quality.isDirectFile,
+                                    directFileName = video.directFileName,
+                                    customFileName = chosenName,
+                                    mimeType = video.mimeType,
+                                    refererUrl = video.refererUrl,
+                                    mediaKind = video.mediaKind
+                                )
+                                DownloadService.enqueue(this@ShareActivity, task)
+                                Toast.makeText(
+                                    this@ShareActivity,
+                                    "Downloading ${quality.label}…",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                                finish()
+                            }
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        extractFromIntent(intent)?.let { newUrl ->
+            currentUrlState = newUrl
+        }
+    }
+
+    private fun extractFromIntent(intent: Intent?): String? {
+        val sharedText = if (intent?.action == Intent.ACTION_SEND) {
+            intent.getStringExtra(Intent.EXTRA_TEXT)
+        } else {
+            null
+        }
+        return VideoExtractor.extractUrl(sharedText)
+    }
+}

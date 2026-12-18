@@ -1,0 +1,119 @@
+package com.sdm.mobile.model
+
+import java.util.UUID
+
+enum class MediaKind {
+    VIDEO,
+    AUDIO,
+    APP,
+    ARCHIVE,
+    DOCUMENT,
+    IMAGE,
+    FILE
+}
+
+data class VideoQuality(
+    val id: String,
+    val formatSelector: String,
+    val label: String,
+    val detail: String,
+    val height: Int,
+    val ext: String,
+    val fileSizeBytes: Long?,
+    val isAudioOnly: Boolean = false,
+    val isDirectFile: Boolean = false,
+    val directUrl: String? = null
+)
+
+data class PlaylistEntry(
+    val id: String,
+    val url: String,
+    val title: String,
+    val durationSec: Long,
+    val thumbnailUrl: String?
+)
+
+data class VideoInfo(
+    val url: String,
+    val title: String,
+    val extractor: String,
+    val durationSec: Long,
+    val thumbnailUrl: String?,
+    val qualities: List<VideoQuality>,
+    val isDirectFile: Boolean = false,
+    val directFileName: String? = null,
+    val customFileName: String? = null,
+    val mimeType: String? = null,
+    val mediaKind: MediaKind = MediaKind.VIDEO,
+    val refererUrl: String? = null,
+    val isPlaylist: Boolean = false,
+    val hasPlaylistSwitch: Boolean = false,
+    val playlistEntries: List<PlaylistEntry> = emptyList()
+)
+
+enum class DownloadStatus {
+    QUEUED,
+    RESUMING,
+    DOWNLOADING,
+    MERGING,
+    PAUSED,
+    COMPLETED,
+    FAILED,
+    CANCELLED
+}
+
+data class DownloadTask(
+    val id: String = UUID.randomUUID().toString(),
+    val url: String,
+    val title: String,
+    val extractor: String,
+    val thumbnailUrl: String?,
+    val qualityLabel: String,
+    val formatSelector: String,
+    val isAudioOnly: Boolean,
+    val isDirectFile: Boolean = false,
+    val directFileName: String? = null,
+    val customFileName: String? = null,
+    val mimeType: String? = null,
+    val refererUrl: String? = null,
+    val mediaKind: MediaKind = MediaKind.VIDEO,
+    val status: DownloadStatus = DownloadStatus.QUEUED,
+    val progress: Float = 0f,
+    val speedBps: Long = 0L,
+    val speedText: String = "",
+    val etaText: String = "",
+    val outputPath: String? = null,
+    val outputUri: String? = null,
+    val error: String? = null,
+    val createdAtMs: Long = System.currentTimeMillis()
+)
+
+fun sanitizeFileName(raw: String): String =
+    raw.trim().replace(Regex("[\\\\/:*?\"<>|\\r\\n]+"), "_").take(140)
+
+fun formatBytes(bytes: Long?): String {
+    if (bytes == null || bytes <= 0L) return ""
+    val kb = 1024.0
+    val mb = kb * 1024.0
+    val gb = mb * 1024.0
+    return when {
+        bytes >= gb -> String.format("%.2f GB", bytes / gb)
+        bytes >= mb -> String.format("%.1f MB", bytes / mb)
+        bytes >= kb -> String.format("%.0f KB", bytes / kb)
+        else -> "$bytes B"
+    }
+}
+
+fun formatSpeed(bps: Long): String {
+    if (bps <= 0L) return "0 B/s"
+    return "${formatBytes(bps)}/s"
+}
+
+fun formatDuration(seconds: Long): String {
+    if (seconds <= 0L) return ""
+    val h = seconds / 3600
+    val m = (seconds % 3600) / 60
+    val s = seconds % 60
+    return if (h > 0) String.format("%d:%02d:%02d", h, m, s)
+    else String.format("%d:%02d", m, s)
+}
