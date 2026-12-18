@@ -30,6 +30,9 @@ class SdmApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        // Allow all 32 parallel workers to reuse persistent HTTP/TLS Keep-Alive sockets
+        System.setProperty("http.keepAlive", "true")
+        System.setProperty("http.maxConnections", "32")
         StoragePreferences.init(this)
         CookieStore.init(this)
         DownloadRepository.init(this)

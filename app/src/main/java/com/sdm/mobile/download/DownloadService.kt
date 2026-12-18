@@ -324,8 +324,10 @@ class DownloadService : Service() {
         val ariaPerServer = conns.coerceAtMost(16)
         val ariaArgs = "aria2c:-x $ariaPerServer -s $conns -k 1M --continue=true " +
             "--always-resume=true --allow-overwrite=true --auto-save-interval=1 " +
-            "--file-allocation=none --disable-ipv6=true " +
+            "--file-allocation=none --disk-cache=32M --disable-ipv6=true " +
+            "--enable-http-pipelining=true --stream-piece-selector=geom " +
             "--optimize-concurrent-downloads=true --http-accept-gzip=true " +
+            "--max-download-limit=0 --max-overall-download-limit=0 " +
             "--max-tries=5 --retry-wait=1 --timeout=15 --lowest-speed-limit=0"
 
         val request = if (loadInfoJson != null) {
@@ -344,7 +346,8 @@ class DownloadService : Service() {
             addOption("--force-ipv4")
             addOption("--retries", "5")
             addOption("--fragment-retries", "5")
-            addOption("--buffer-size", "64K")
+            addOption("--buffer-size", "256K")
+            addOption("--http-chunk-size", "10M")
             addOption("--concurrent-fragments", conns.toString())
             SdmApp.ytDlpCacheDir?.let { addOption("--cache-dir", it) }
             val cookies = CookieStore.cookiesPathForUrl(task.url)
@@ -514,7 +517,12 @@ class DownloadService : Service() {
         }
 
         if (acceptRanges && totalBytes >= 512L * 1024L) {
-            val chunkSize = 1024L * 1024L // Fixed 1 MB chunks so resume indices match deterministically
+            // Larger chunks (2 MB / 4 MB) reduce per-chunk HTTP overhead on fast Wi-Fi/5G while staying resumable
+            val chunkSize = when {
+                totalBytes >= 100L * 1024L * 1024L -> 4L * 1024L * 1024L
+                totalBytes >= 16L * 1024L * 1024L -> 2L * 1024L * 1024L
+                else -> 1024L * 1024L
+            }
             val alreadyDone = if (outFile.exists() && outFile.length() == totalBytes && chunkLog.exists()) {
                 chunkLog.readLines().mapNotNull { it.toIntOrNull() }.toMutableSet()
             } else {
@@ -545,7 +553,7 @@ class DownloadService : Service() {
             coroutineScope {
                 (0 until actualWorkers).map {
                     async(Dispatchers.IO) {
-                        val buf = ByteArray(256 * 1024)
+                        val buf = ByteArray(512 * 1024)
                         while (isActive) {
                             val (chunkIdx, start, end) = queue.poll() ?: break
                             var attempt = 0
