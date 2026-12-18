@@ -119,6 +119,8 @@ object DownloadRepository {
                     refererUrl = o.optString("refererUrl").takeIf { it.isNotBlank() },
                     mediaKind = runCatching { MediaKind.valueOf(o.optString("mediaKind")) }
                         .getOrDefault(MediaKind.VIDEO),
+                    clipStartSec = o.optLong("clipStartSec", -1L).takeIf { it >= 0L },
+                    clipEndSec = o.optLong("clipEndSec", -1L).takeIf { it > 0L },
                     status = restoredStatus,
                     progress = o.optDouble("progress", 0.0).toFloat(),
                     outputPath = o.optString("outputPath").takeIf { it.isNotBlank() },
@@ -154,6 +156,8 @@ object DownloadRepository {
                             put("mimeType", t.mimeType ?: "")
                             put("refererUrl", t.refererUrl ?: "")
                             put("mediaKind", t.mediaKind.name)
+                            put("clipStartSec", t.clipStartSec ?: -1L)
+                            put("clipEndSec", t.clipEndSec ?: -1L)
                             put("status", t.status.name)
                             put("progress", t.progress.toDouble())
                             put("outputPath", t.outputPath ?: "")

@@ -12,6 +12,7 @@ import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import android.util.Log
+import android.webkit.CookieManager
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.sdm.mobile.SdmApp
@@ -19,6 +20,7 @@ import com.sdm.mobile.extract.VideoExtractor
 import com.sdm.mobile.model.DownloadStatus
 import com.sdm.mobile.model.DownloadTask
 import com.sdm.mobile.model.formatBytes
+import com.sdm.mobile.model.formatYtDlpTimestamp
 import com.sdm.mobile.storage.CookieStore
 import com.sdm.mobile.storage.StoragePreferences
 import com.sdm.mobile.ui.MainActivity
@@ -238,7 +240,7 @@ class DownloadService : Service() {
                         )
                     }
 
-                    val downloadedFile = if (task.isDirectFile) {
+                    val downloadedFile = if (task.isDirectFile && !task.hasClipRange) {
                         downloadDirectResumable(task, workDir)
                     } else {
                         downloadWithYtDlp(task, workDir)
@@ -316,10 +318,41 @@ class DownloadService : Service() {
             // Cached CDN URL likely expired — delete stale info.json and fall back to fresh extraction
             cachedInfoJson.delete()
         }
+        if (VideoExtractor.isTikTokUrl(task.url)) {
+            val apiHosts = listOf(
+                "api16-normal-c-useast1a.tiktokv.com",
+                "api22-normal-c-useast2a.tiktokv.com",
+                null
+            )
+            var lastError: Throwable? = null
+            for (host in apiHosts) {
+                if (pausedByUser.contains(task.id)) throw CancellationException("Paused by user")
+                val attempt = runCatching {
+                    executeYtDlpAttempt(
+                        task = task,
+                        workDir = workDir,
+                        loadInfoJson = null,
+                        forceIpv4 = host == null,
+                        tikTokApiHost = host
+                    )
+                }
+                if (attempt.isSuccess) return attempt.getOrThrow()
+                lastError = attempt.exceptionOrNull()
+                if (pausedByUser.contains(task.id)) throw CancellationException("Paused by user")
+            }
+            throw lastError ?: IllegalStateException("TikTok download failed")
+        }
+
         return executeYtDlpAttempt(task, workDir, loadInfoJson = null)
     }
 
-    private fun executeYtDlpAttempt(task: DownloadTask, workDir: File, loadInfoJson: File?): File {
+    private fun executeYtDlpAttempt(
+        task: DownloadTask,
+        workDir: File,
+        loadInfoJson: File?,
+        forceIpv4: Boolean = true,
+        tikTokApiHost: String? = null
+    ): File {
         val conns = StoragePreferences.connections.value.coerceIn(4, 32)
         val ariaPerServer = conns.coerceAtMost(16)
         val ariaArgs = "aria2c:-x $ariaPerServer -s $conns -k 1M --continue=true " +
@@ -343,7 +376,9 @@ class DownloadService : Service() {
             addOption("--no-warnings")
             addOption("--no-mtime")
             addOption("--continue")
-            addOption("--force-ipv4")
+            if (forceIpv4) {
+                addOption("--force-ipv4")
+            }
             addOption("--retries", "5")
             addOption("--fragment-retries", "5")
             addOption("--buffer-size", "256K")
@@ -363,17 +398,33 @@ class DownloadService : Service() {
                 }
                 addOption("--extractor-args", "youtube:player_client=$clients")
             }
+            if (VideoExtractor.isTikTokUrl(task.url) && !tikTokApiHost.isNullOrBlank()) {
+                addOption("--extractor-args", "tiktok:api_hostname=$tikTokApiHost")
+            }
             if (!task.refererUrl.isNullOrBlank()) {
                 addOption("--referer", task.refererUrl)
+                addOption("--user-agent", BROWSER_USER_AGENT)
+            } else if (VideoExtractor.isTikTokUrl(task.url)) {
+                addOption("--referer", "https://www.tiktok.com/")
             }
             if (!cookies.isNullOrBlank()) {
                 addOption("--cookies", cookies)
             }
-            addOption("-f", task.formatSelector)
+            if (task.formatSelector.isNotBlank() && task.formatSelector != "direct") {
+                addOption("-f", task.formatSelector)
+            }
             addOption("-o", File(workDir, "%(title).120B.%(ext)s").absolutePath)
 
-            addOption("--downloader", "aria2c")
-            addOption("--downloader-args", ariaArgs)
+            if (task.hasClipRange) {
+                val startStr = formatYtDlpTimestamp(task.clipStartSec!!)
+                val endStr = formatYtDlpTimestamp(task.clipEndSec!!)
+                // Use yt-dlp's built-in ffmpeg section downloader (aria2c does not support time-range clipping)
+                addOption("--download-sections", "*$startStr-$endStr")
+            } else if (!VideoExtractor.isTikTokUrl(task.url)) {
+                // TikTok CDNs often reject 16-32 parallel aria2c connections with 403; use yt-dlp's native downloader for TikTok
+                addOption("--downloader", "aria2c")
+                addOption("--downloader-args", ariaArgs)
+            }
 
             if (task.isAudioOnly) {
                 addOption("-x")
@@ -400,10 +451,23 @@ class DownloadService : Service() {
             }
         }
 
+        val clipDurationSec = if (task.hasClipRange) {
+            (task.clipEndSec!! - task.clipStartSec!!).coerceAtLeast(1L).toFloat()
+        } else {
+            null
+        }
         var lastKnownPct = (task.progress * 100f).coerceIn(0f, 100f)
         YoutubeDL.getInstance().execute(request, task.id) { progress, etaInSeconds, line ->
             if (pausedByUser.contains(task.id)) return@execute
-            val rawPct = if (progress >= 0f) progress else extractPercent(line)
+            val ffmpegPct = if (clipDurationSec != null) {
+                extractFfmpegTimeSec(line)?.let { sec -> (sec / clipDurationSec * 100f).coerceIn(0f, 99f) }
+            } else {
+                null
+            }
+            val rawPct = when {
+                progress >= 0f -> progress
+                else -> extractPercent(line) ?: ffmpegPct
+            }
             val pct = (rawPct ?: lastKnownPct).coerceIn(0f, 100f)
             if (rawPct != null) lastKnownPct = pct
             val isMerging = line.contains("[Merger]", ignoreCase = true) ||
@@ -462,13 +526,15 @@ class DownloadService : Service() {
         val chunkLog = File(workDir, "done_chunks.txt")
         val workers = StoragePreferences.connections.value.coerceIn(4, 32)
 
+        val webCookie = runCatching { CookieManager.getInstance().getCookie(task.url) }.getOrNull()
         val probe = (URL(task.url).openConnection() as HttpURLConnection).apply {
             requestMethod = "HEAD"
             instanceFollowRedirects = true
             connectTimeout = 10_000
             readTimeout = 10_000
-            setRequestProperty("User-Agent", USER_AGENT)
+            setRequestProperty("User-Agent", BROWSER_USER_AGENT)
             if (!task.refererUrl.isNullOrBlank()) setRequestProperty("Referer", task.refererUrl)
+            if (!webCookie.isNullOrBlank()) setRequestProperty("Cookie", webCookie)
         }
         val totalBytes = probe.contentLengthLong
         val acceptRanges = probe.getHeaderField("Accept-Ranges")?.contains("bytes", ignoreCase = true) == true
@@ -563,10 +629,11 @@ class DownloadService : Service() {
                                     instanceFollowRedirects = true
                                     connectTimeout = 15_000
                                     readTimeout = 30_000
-                                    setRequestProperty("User-Agent", USER_AGENT)
+                                    setRequestProperty("User-Agent", BROWSER_USER_AGENT)
                                     setRequestProperty("Connection", "keep-alive")
                                     setRequestProperty("Range", "bytes=$offset-$end")
                                     if (!task.refererUrl.isNullOrBlank()) setRequestProperty("Referer", task.refererUrl)
+                                    if (!webCookie.isNullOrBlank()) setRequestProperty("Cookie", webCookie)
                                 }
                                 try {
                                     conn.inputStream.use { input ->
@@ -606,8 +673,9 @@ class DownloadService : Service() {
                 instanceFollowRedirects = true
                 connectTimeout = 15_000
                 readTimeout = 30_000
-                setRequestProperty("User-Agent", USER_AGENT)
+                setRequestProperty("User-Agent", BROWSER_USER_AGENT)
                 if (!task.refererUrl.isNullOrBlank()) setRequestProperty("Referer", task.refererUrl)
+                if (!webCookie.isNullOrBlank()) setRequestProperty("Cookie", webCookie)
                 if (existingLen > 0L) setRequestProperty("Range", "bytes=$existingLen-")
             }
             try {
@@ -648,6 +716,15 @@ class DownloadService : Service() {
     private fun extractPercent(line: String): Float? {
         val m = PERCENT_REGEX.find(line) ?: return null
         return (m.groupValues[1].ifBlank { m.groupValues[2] }).toFloatOrNull()
+    }
+
+    private fun extractFfmpegTimeSec(line: String): Float? {
+        val m = FFMPEG_TIME_REGEX.find(line) ?: return null
+        val h = m.groupValues[1].toIntOrNull() ?: return null
+        val min = m.groupValues[2].toIntOrNull() ?: return null
+        val sec = m.groupValues[3].toIntOrNull() ?: return null
+        val frac = m.groupValues[4].takeIf { it.isNotEmpty() }?.let { "0.$it".toFloatOrNull() } ?: 0f
+        return h * 3600f + min * 60f + sec + frac
     }
 
     private fun extractEta(line: String): String {
@@ -782,8 +859,11 @@ class DownloadService : Service() {
     companion object {
         private const val TAG = "DownloadService"
         private const val USER_AGENT = "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36"
+        private const val BROWSER_USER_AGENT =
+            "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
         private const val FOREGROUND_ID = 1001
         private val PERCENT_REGEX = Regex("\\((\\d{1,3})%\\)|(\\d{1,3}(?:\\.\\d+)?)%")
+        private val FFMPEG_TIME_REGEX = Regex("time=(\\d{2}):(\\d{2}):(\\d{2})(?:\\.(\\d+))?")
         private val ETA_REGEX = Regex("ETA(?:\\s|:)+([0-9][0-9hms\\:]*)", RegexOption.IGNORE_CASE)
         private val ARIA_SPEED_REGEX = Regex("DL:([0-9.]+)\\s*([KMG])?i?B(?:/s)?", RegexOption.IGNORE_CASE)
         private val STD_SPEED_REGEX = Regex("([0-9.]+)\\s*([KMG])?i?B/s", RegexOption.IGNORE_CASE)

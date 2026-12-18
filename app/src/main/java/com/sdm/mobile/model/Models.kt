@@ -51,6 +51,13 @@ data class VideoInfo(
     val playlistEntries: List<PlaylistEntry> = emptyList()
 )
 
+data class ClipRange(
+    val startSec: Long,
+    val endSec: Long
+) {
+    fun formatLabel(): String = "${formatTimestamp(startSec)}–${formatTimestamp(endSec)}"
+}
+
 enum class DownloadStatus {
     QUEUED,
     RESUMING,
@@ -77,6 +84,8 @@ data class DownloadTask(
     val mimeType: String? = null,
     val refererUrl: String? = null,
     val mediaKind: MediaKind = MediaKind.VIDEO,
+    val clipStartSec: Long? = null,
+    val clipEndSec: Long? = null,
     val status: DownloadStatus = DownloadStatus.QUEUED,
     val progress: Float = 0f,
     val speedBps: Long = 0L,
@@ -86,7 +95,10 @@ data class DownloadTask(
     val outputUri: String? = null,
     val error: String? = null,
     val createdAtMs: Long = System.currentTimeMillis()
-)
+) {
+    val hasClipRange: Boolean
+        get() = clipStartSec != null && clipEndSec != null && clipStartSec >= 0L && clipEndSec > clipStartSec
+}
 
 fun sanitizeFileName(raw: String): String =
     raw.trim().replace(Regex("[\\\\/:*?\"<>|\\r\\n]+"), "_").take(140)
@@ -116,4 +128,47 @@ fun formatDuration(seconds: Long): String {
     val s = seconds % 60
     return if (h > 0) String.format("%d:%02d:%02d", h, m, s)
     else String.format("%d:%02d", m, s)
+}
+
+fun formatTimestamp(seconds: Long): String {
+    val clamped = seconds.coerceAtLeast(0L)
+    val h = clamped / 3600
+    val m = (clamped % 3600) / 60
+    val s = clamped % 60
+    return if (h > 0) String.format("%d:%02d:%02d", h, m, s)
+    else String.format("%d:%02d", m, s)
+}
+
+fun formatYtDlpTimestamp(seconds: Long): String {
+    val clamped = seconds.coerceAtLeast(0L)
+    val h = clamped / 3600
+    val m = (clamped % 3600) / 60
+    val s = clamped % 60
+    return String.format("%02d:%02d:%02d", h, m, s)
+}
+
+/**
+ * Parses "SS", "MM:SS", or "HH:MM:SS" into total seconds, or returns null if invalid.
+ */
+fun parseTimestamp(raw: String): Long? {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return null
+    val parts = trimmed.split(":")
+    if (parts.size > 3) return null
+    val nums = parts.map { it.toLongOrNull() ?: return null }
+    if (nums.any { it < 0L }) return null
+    return when (nums.size) {
+        1 -> nums[0]
+        2 -> {
+            val (m, s) = nums
+            if (s >= 60L) return null
+            m * 60L + s
+        }
+        3 -> {
+            val (h, m, s) = nums
+            if (m >= 60L || s >= 60L) return null
+            h * 3600L + m * 60L + s
+        }
+        else -> null
+    }
 }

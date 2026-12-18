@@ -10,6 +10,7 @@ import androidx.core.content.pm.ShortcutInfoCompat
 import androidx.core.content.pm.ShortcutManagerCompat
 import androidx.core.graphics.drawable.IconCompat
 import com.sdm.mobile.download.DownloadRepository
+import com.sdm.mobile.extract.AdBlocker
 import com.sdm.mobile.storage.CookieStore
 import com.sdm.mobile.storage.StoragePreferences
 import com.sdm.mobile.ui.MainActivity
@@ -35,6 +36,7 @@ class SdmApp : Application() {
         System.setProperty("http.maxConnections", "32")
         StoragePreferences.init(this)
         CookieStore.init(this)
+        AdBlocker.init(this)
         DownloadRepository.init(this)
         val qjs = File(applicationInfo.nativeLibraryDir, "libqjs.so")
         if (qjs.exists()) {

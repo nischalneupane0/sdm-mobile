@@ -25,6 +25,7 @@ import com.sdm.mobile.download.DownloadService
 import com.sdm.mobile.extract.VideoExtractor
 import com.sdm.mobile.model.DownloadTask
 import com.sdm.mobile.model.VideoInfo
+import com.sdm.mobile.model.sanitizeFileName
 import com.sdm.mobile.ui.theme.SdmTheme
 
 /**
@@ -132,26 +133,43 @@ class ShareActivity : ComponentActivity() {
                                 ).show()
                                 finish()
                             },
-                            onDownload = { video, quality, chosenName ->
+                            onDownload = { video, quality, chosenName, clipRange ->
+                                val label = if (clipRange != null) {
+                                    "${quality.label} · ${clipRange.formatLabel()}"
+                                } else {
+                                    quality.label
+                                }
+                                val resolvedDirectName = if (quality.directUrl != null) {
+                                    "${sanitizeFileName(chosenName)}.${quality.ext}"
+                                } else {
+                                    video.directFileName
+                                }
                                 val task = DownloadTask(
                                     url = quality.directUrl ?: video.url,
                                     title = chosenName,
                                     extractor = video.extractor,
                                     thumbnailUrl = video.thumbnailUrl,
-                                    qualityLabel = quality.label,
+                                    qualityLabel = label,
                                     formatSelector = quality.formatSelector,
                                     isAudioOnly = quality.isAudioOnly,
                                     isDirectFile = quality.isDirectFile,
-                                    directFileName = video.directFileName,
+                                    directFileName = resolvedDirectName,
                                     customFileName = chosenName,
                                     mimeType = video.mimeType,
                                     refererUrl = video.refererUrl,
-                                    mediaKind = video.mediaKind
+                                    mediaKind = video.mediaKind,
+                                    clipStartSec = clipRange?.startSec,
+                                    clipEndSec = clipRange?.endSec
                                 )
                                 DownloadService.enqueue(this@ShareActivity, task)
+                                val toastMsg = if (clipRange != null) {
+                                    "Downloading clip (${clipRange.formatLabel()})…"
+                                } else {
+                                    "Downloading ${quality.label}…"
+                                }
                                 Toast.makeText(
                                     this@ShareActivity,
-                                    "Downloading ${quality.label}…",
+                                    toastMsg,
                                     Toast.LENGTH_SHORT
                                 ).show()
                                 finish()
@@ -172,11 +190,19 @@ class ShareActivity : ComponentActivity() {
     }
 
     private fun extractFromIntent(intent: Intent?): String? {
-        val sharedText = if (intent?.action == Intent.ACTION_SEND) {
-            intent.getStringExtra(Intent.EXTRA_TEXT)
-        } else {
-            null
+        if (intent == null) return null
+        val candidates = buildList {
+            if (intent.action == Intent.ACTION_SEND) {
+                intent.getStringExtra(Intent.EXTRA_TEXT)?.let(::add)
+                intent.getStringExtra(Intent.EXTRA_SUBJECT)?.let(::add)
+                intent.clipData?.let { clip ->
+                    for (i in 0 until clip.itemCount) {
+                        clip.getItemAt(i)?.text?.toString()?.let(::add)
+                    }
+                }
+            }
+            intent.dataString?.let(::add)
         }
-        return VideoExtractor.extractUrl(sharedText)
+        return candidates.firstNotNullOfOrNull { VideoExtractor.extractUrl(it) }
     }
 }

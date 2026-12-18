@@ -1,5 +1,6 @@
 package com.sdm.mobile.extract
 
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import com.sdm.mobile.SdmApp
 import com.sdm.mobile.model.MediaKind
@@ -75,14 +76,17 @@ object VideoExtractor {
     ): Result<VideoInfo> =
         withContext(Dispatchers.IO) {
             runCatching {
-                if (forcePlaylist || isDedicatedPlaylistUrl(url)) {
+                val targetUrl = if (isTikTokUrl(url)) resolveTikTokUrl(url) else url
+                val effectiveCookies = cookiesPath ?: CookieStore.cookiesPathForUrl(targetUrl)
+
+                if (forcePlaylist || isDedicatedPlaylistUrl(targetUrl)) {
                     SdmApp.engineReady.first { it }
-                    return@runCatching inspectPlaylist(url, cookiesPath)
+                    return@runCatching inspectPlaylist(targetUrl, effectiveCookies)
                 }
 
                 // Skip HTTP HEAD direct-file probe on known social/video platforms to save 0.5-1.5s
-                if (!isKnownVideoSite(url)) {
-                    val direct = probeDirectFile(url)
+                if (!isKnownVideoSite(targetUrl)) {
+                    val direct = probeDirectFile(targetUrl)
                     if (direct != null) {
                         return@runCatching direct
                     }
@@ -91,25 +95,55 @@ object VideoExtractor {
                 // Wait until SdmApp finishes unpacking embedded yt-dlp/ffmpeg/aria2c.
                 SdmApp.engineReady.first { it }
 
-                val ytResult = runCatching { inspectWithYtDlp(url, cookiesPath, refererUrl = null, forceIpv4 = true) }
+                val ytResult = runCatching { inspectWithYtDlp(targetUrl, effectiveCookies, refererUrl = null, forceIpv4 = true) }
                     .recoverCatching { err ->
                         val msg = err.message.orEmpty()
                         if (msg.contains("No address associated", ignoreCase = true) ||
                             msg.contains("Errno 7", ignoreCase = true) ||
                             msg.contains("TransportError", ignoreCase = true)
                         ) {
-                            inspectWithYtDlp(url, cookiesPath, refererUrl = null, forceIpv4 = false)
+                            inspectWithYtDlp(targetUrl, effectiveCookies, refererUrl = null, forceIpv4 = false)
+                        } else if (isTikTokUrl(targetUrl)) {
+                            // Retry TikTok with alternate mobile API hostnames when default web/API extraction fails
+                            runCatching {
+                                inspectWithYtDlp(
+                                    targetUrl,
+                                    effectiveCookies,
+                                    refererUrl = "https://www.tiktok.com/",
+                                    forceIpv4 = false,
+                                    tikTokApiHost = "api16-normal-c-useast1a.tiktokv.com"
+                                )
+                            }.recoverCatching {
+                                inspectWithYtDlp(
+                                    targetUrl,
+                                    effectiveCookies,
+                                    refererUrl = "https://www.tiktok.com/",
+                                    forceIpv4 = false,
+                                    tikTokApiHost = "api22-normal-c-useast2a.tiktokv.com"
+                                )
+                            }.getOrThrow()
                         } else {
                             throw err
                         }
                     }
-                ytResult.getOrNull()?.let { return@runCatching it }
+                val ytInfo = ytResult.getOrNull()
+                val isGenericFallback = ytInfo != null &&
+                    ytInfo.extractor.equals("Generic", ignoreCase = true) &&
+                    ytInfo.qualities.none { it.height > 0 }
 
-                // Fallback: sniff the webpage HTML for embedded <video>, <source>, og:video,
-                // .m3u8/.mpd streams, direct .mp4/.webm/.mp3 URLs, or embedded video iframes.
-                val sniffed = sniffPageMedia(url, cookiesPath)
+                if (ytInfo != null && !isGenericFallback) {
+                    return@runCatching ytInfo
+                }
+
+                // Fallback (or richer upgrade for generic HTML pages): sniff the webpage HTML for
+                // <video>, <source>, og:video, .m3u8/.mpd streams, direct .mp4/.webm/.mp3 links, or embedded iframes.
+                val sniffed = sniffPageMedia(targetUrl, effectiveCookies)
                 if (sniffed != null) {
                     return@runCatching sniffed
+                }
+
+                if (ytInfo != null) {
+                    return@runCatching ytInfo
                 }
 
                 // Re-throw the original yt-dlp error if nothing downloadable was found on the page.
@@ -121,7 +155,8 @@ object VideoExtractor {
         url: String,
         cookiesPath: String?,
         refererUrl: String?,
-        forceIpv4: Boolean = true
+        forceIpv4: Boolean = true,
+        tikTokApiHost: String? = null
     ): VideoInfo {
         val request = YoutubeDLRequest(url).apply {
             addOption("--no-playlist")
@@ -143,8 +178,13 @@ object VideoExtractor {
                 }
                 addOption("--extractor-args", "youtube:player_client=$clients")
             }
+            if (isTikTokUrl(url) && !tikTokApiHost.isNullOrBlank()) {
+                addOption("--extractor-args", "tiktok:api_hostname=$tikTokApiHost")
+            }
             if (!refererUrl.isNullOrBlank()) {
                 addOption("--referer", refererUrl)
+            } else if (isTikTokUrl(url)) {
+                addOption("--referer", "https://www.tiktok.com/")
             }
             if (!cookiesPath.isNullOrBlank()) {
                 addOption("--cookies", cookiesPath)
@@ -168,6 +208,7 @@ object VideoExtractor {
             }
             .sortedWith(
                 compareByDescending<com.yausername.youtubedl_android.mapper.VideoFormat> { effectiveResolution(it) }
+                    .thenByDescending { if (isTikTokUrl(url) && !isWatermarkedFormat(it)) 1 else 0 }
                     .thenByDescending { it.fps }
                     .thenByDescending { videoCodecScore(it.vcodec) }
                     .thenByDescending { it.tbr }
@@ -209,7 +250,11 @@ object VideoExtractor {
             }
             // Prefer AAC (m4a) audio for universal HW+SW playback inside MP4, fallback to bestaudio
             val selector = if (hasAudio) {
-                f.formatId ?: "best[height<=$res]/best"
+                if (!f.formatId.isNullOrBlank()) {
+                    "${f.formatId}/best[height<=$res]/best"
+                } else {
+                    "best[height<=$res]/best"
+                }
             } else {
                 "${f.formatId}+bestaudio[ext=m4a]/${f.formatId}+bestaudio/bv*+ba/b"
             }
@@ -390,10 +435,16 @@ object VideoExtractor {
             }
             if (conn.responseCode !in 200..399) return null
             conn.inputStream.bufferedReader().use { reader ->
-                val buf = CharArray(1024 * 512) // Read up to 512 KB of HTML
-                val read = reader.read(buf)
-                if (read <= 0) return null
-                String(buf, 0, read)
+                val maxChars = 1024 * 512 // Read up to 512 KB of HTML
+                val sb = StringBuilder(8192)
+                val chunk = CharArray(8192)
+                while (sb.length < maxChars) {
+                    val n = reader.read(chunk, 0, minOf(chunk.size, maxChars - sb.length))
+                    if (n <= 0) break
+                    sb.append(chunk, 0, n)
+                }
+                if (sb.isEmpty()) return null
+                sb.toString()
             }
         } catch (_: Exception) {
             return null
@@ -401,8 +452,11 @@ object VideoExtractor {
             conn?.disconnect()
         }
 
+        // Strip HTML comments so commented-out <video> tags aren't falsely picked up
+        val cleanHtml = Regex("<!--[\\s\\S]*?-->").replace(html, "")
+
         val pageTitle = Regex("<title[^>]*>([^<]+)</title>", RegexOption.IGNORE_CASE)
-            .find(html)?.groupValues?.get(1)?.trim()
+            .find(cleanHtml)?.groupValues?.get(1)?.trim()
             ?.replace("&amp;", "&")?.replace("&#39;", "'")?.replace("&quot;", "\"")
             ?.takeIf { it.isNotBlank() }
             ?: Uri.parse(pageUrl).host
@@ -411,7 +465,14 @@ object VideoExtractor {
         val ogImage = Regex(
             "<meta[^>]+(?:property|name)=[\"']og:image[\"'][^>]+content=[\"']([^\"']+)[\"']",
             RegexOption.IGNORE_CASE
-        ).find(html)?.groupValues?.get(1)?.let { resolveUrl(pageUrl, it) }
+        ).find(cleanHtml)?.groupValues?.get(1)?.let { resolveUrl(pageUrl, it) }
+
+        val videoPoster = Regex(
+            "<video[^>]+poster=[\"']([^\"']+)[\"']",
+            RegexOption.IGNORE_CASE
+        ).find(cleanHtml)?.groupValues?.get(1)?.let { resolveUrl(pageUrl, it) }
+
+        val thumbnail = ogImage ?: videoPoster
 
         val discovered = linkedSetOf<String>()
 
@@ -419,22 +480,41 @@ object VideoExtractor {
         Regex(
             "<meta[^>]+(?:property|name)=[\"'](?:og:video(?::secure_url|:url)?|twitter:player:stream)[\"'][^>]+content=[\"']([^\"']+)[\"']",
             RegexOption.IGNORE_CASE
-        ).findAll(html).forEach { m ->
+        ).findAll(cleanHtml).forEach { m ->
             resolveUrl(pageUrl, m.groupValues[1])?.let(discovered::add)
         }
 
-        // 2. <video src="..."> and <source src="...">
+        // 2. <video> / <source> tags (src, data-src, data-video, data-url)
         Regex(
-            "<(?:video|source)[^>]+src=[\"']([^\"']+)[\"']",
+            "<(?:video|source)[^>]+(?:src|data-src|data-video|data-url)=[\"']([^\"']+)[\"']",
             RegexOption.IGNORE_CASE
-        ).findAll(html).forEach { m ->
+        ).findAll(cleanHtml).forEach { m ->
+            resolveUrl(pageUrl, m.groupValues[1])?.let(discovered::add)
+        }
+
+        // 2b. Direct media links in <a href="...mp4/webm/mkv/mov/mp3/m3u8/mpd">
+        Regex(
+            "<a[^>]+href=[\"']([^\"']+\\.(?:mp4|webm|mkv|mov|m4v|mp3|m4a|m3u8|mpd)(?:\\?[^\"']*)?)[\"']",
+            RegexOption.IGNORE_CASE
+        ).findAll(cleanHtml).forEach { m ->
             resolveUrl(pageUrl, m.groupValues[1])?.let(discovered::add)
         }
 
         // 3. Direct media URLs in attributes or inline JS/JSON (.m3u8, .mpd, .mp4, .webm, .mkv, .mp3)
-        val unescapedHtml = html.replace("\\/", "/")
+        val unescapedHtml = cleanHtml
+            .replace("\\u002F", "/")
+            .replace("\\u0026", "&")
+            .replace("\\/", "/")
+        if (isTikTokUrl(pageUrl)) {
+            Regex("\"(?:playAddr|downloadAddr)\"\\s*:\\s*\"(https?://[^\"]+)\"")
+                .findAll(unescapedHtml)
+                .forEach { m ->
+                    val clean = m.groupValues[1].replace("&amp;", "&")
+                    if (clean.startsWith("http")) discovered.add(clean)
+                }
+        }
         Regex(
-            "(https?://[^\"'\\s<>\\\\]+\\.(?:m3u8|mpd|mp4|webm|mkv|mp3)(?:\\?[^\"'\\s<>\\\\]*)?)",
+            "(https?://[^\"'\\s<>\\\\]+\\.(?:m3u8|mpd|mp4|webm|mkv|mov|m4v|mp3|m4a)(?:\\?[^\"'\\s<>\\\\]*)?)",
             RegexOption.IGNORE_CASE
         ).findAll(unescapedHtml).forEach { m ->
             val clean = m.groupValues[1].replace("&amp;", "&")
@@ -452,37 +532,52 @@ object VideoExtractor {
                 ?.let { info ->
                     return info.copy(
                         title = if (info.title == "Untitled Media") pageTitle else info.title,
-                        thumbnailUrl = info.thumbnailUrl ?: ogImage,
+                        thumbnailUrl = info.thumbnailUrl ?: thumbnail,
                         extractor = Uri.parse(pageUrl).host?.removePrefix("www.") ?: "Web Page",
                         refererUrl = pageUrl
                     )
                 }
         }
 
-        // 5. Direct video/audio files found on the page
+        // 5. Direct video/audio files found on the page (probe sizes in parallel)
         val directMedia = discovered.filter {
             val lower = it.lowercase()
             !lower.contains(".m3u8") && !lower.contains(".mpd")
         }.take(10)
 
         if (directMedia.isNotEmpty()) {
+            val (sizes, firstDurationSec) = coroutineScope {
+                val sizeDeferreds = directMedia.map { mediaUrl ->
+                    async(Dispatchers.IO) { mediaUrl to probeContentLength(mediaUrl, pageUrl) }
+                }
+                val durDeferred = async(Dispatchers.IO) {
+                    probeMediaDurationSec(directMedia.first(), pageUrl)
+                }
+                sizeDeferreds.awaitAll().toMap() to durDeferred.await()
+            }
+
             val qualities = directMedia.mapIndexed { idx, mediaUrl ->
                 val fileName = parseFileName("", mediaUrl, "")
                 val ext = fileName.substringAfterLast('.', "mp4").lowercase()
                 val isAudio = ext in setOf("mp3", "m4a", "ogg", "wav", "flac")
+                val sizeBytes = sizes[mediaUrl]
+                val sizePart = formatBytes(sizeBytes)
                 val label = if (directMedia.size == 1) {
-                    "Page Video (${ext.uppercase()})"
+                    if (isAudio) "Page Audio (${ext.uppercase()})" else "Page Video (${ext.uppercase()})"
                 } else {
-                    "Video ${idx + 1} (${ext.uppercase()})"
+                    if (isAudio) "Audio ${idx + 1} (${ext.uppercase()})" else "Video ${idx + 1} (${ext.uppercase()})"
                 }
+                val detail = listOf(fileName, sizePart, "Fast Multi-Connection")
+                    .filter { it.isNotBlank() }
+                    .joinToString(" · ")
                 VideoQuality(
                     id = "page_$idx",
                     formatSelector = "direct",
                     label = label,
-                    detail = "$fileName · Fast Multi-Connection",
+                    detail = detail,
                     height = 0,
                     ext = ext,
-                    fileSizeBytes = null,
+                    fileSizeBytes = sizeBytes,
                     isAudioOnly = isAudio,
                     isDirectFile = true,
                     directUrl = mediaUrl
@@ -494,8 +589,8 @@ object VideoExtractor {
                 url = directMedia.first(),
                 title = pageTitle,
                 extractor = Uri.parse(pageUrl).host?.removePrefix("www.") ?: "Web Page",
-                durationSec = 0L,
-                thumbnailUrl = ogImage,
+                durationSec = firstDurationSec,
+                thumbnailUrl = thumbnail,
                 qualities = qualities,
                 isDirectFile = true,
                 directFileName = sanitizeFileName("$pageTitle.$firstExt"),
@@ -536,6 +631,90 @@ object VideoExtractor {
         return runCatching {
             URL(URL(baseUrl), trimmed).toString()
         }.getOrNull()
+    }
+
+    /**
+     * Probes the exact duration (in seconds) of an HLS (.m3u8) playlist or direct video/audio URL.
+     * For HLS playlists, sums #EXTINF segment durations (~150ms); for direct files, uses MediaMetadataRetriever.
+     */
+    fun probeStreamDurationSec(mediaUrl: String?, referer: String?): Long {
+        if (mediaUrl.isNullOrBlank() || (!mediaUrl.startsWith("http://") && !mediaUrl.startsWith("https://"))) {
+            return 0L
+        }
+        if (mediaUrl.lowercase().contains(".m3u8")) {
+            val hlsDur = probeHlsDurationSec(mediaUrl, referer, depth = 0)
+            if (hlsDur > 0L) return hlsDur
+        }
+        return probeMediaDurationSec(mediaUrl, referer)
+    }
+
+    private fun probeHlsDurationSec(m3u8Url: String, referer: String?, depth: Int): Long {
+        if (depth > 2) return 0L
+        var conn: HttpURLConnection? = null
+        val body = try {
+            conn = (URL(m3u8Url).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                instanceFollowRedirects = true
+                connectTimeout = 5000
+                readTimeout = 5000
+                setRequestProperty(
+                    "User-Agent",
+                    "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+                )
+                if (!referer.isNullOrBlank()) setRequestProperty("Referer", referer)
+            }
+            if (conn.responseCode !in 200..399) return 0L
+            conn.inputStream.bufferedReader().use { it.readText() }
+        } catch (_: Exception) {
+            return 0L
+        } finally {
+            conn?.disconnect()
+        }
+
+        // Media playlist: sum all #EXTINF:<seconds>
+        if (body.contains("#EXTINF:", ignoreCase = true)) {
+            var total = 0.0
+            Regex("#EXTINF:([0-9.]+)", RegexOption.IGNORE_CASE).findAll(body).forEach { m ->
+                total += m.groupValues[1].toDoubleOrNull() ?: 0.0
+            }
+            return total.toLong().coerceAtLeast(0L)
+        }
+
+        // Master playlist: follow the first variant stream URL
+        if (body.contains("#EXT-X-STREAM-INF", ignoreCase = true)) {
+            val lines = body.lineSequence().map { it.trim() }.toList()
+            for (i in lines.indices) {
+                if (lines[i].startsWith("#EXT-X-STREAM-INF", ignoreCase = true)) {
+                    val nextUrl = lines.drop(i + 1).firstOrNull { it.isNotBlank() && !it.startsWith("#") }
+                    if (!nextUrl.isNullOrBlank()) {
+                        val resolved = resolveUrl(m3u8Url, nextUrl) ?: continue
+                        val dur = probeHlsDurationSec(resolved, referer, depth + 1)
+                        if (dur > 0L) return dur
+                    }
+                }
+            }
+        }
+        return 0L
+    }
+
+    private fun probeMediaDurationSec(mediaUrl: String?, referer: String?): Long {
+        if (mediaUrl.isNullOrBlank() || (!mediaUrl.startsWith("http://") && !mediaUrl.startsWith("https://"))) {
+            return 0L
+        }
+        val mmr = MediaMetadataRetriever()
+        return try {
+            val headers = mutableMapOf(
+                "User-Agent" to "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+            )
+            if (!referer.isNullOrBlank()) headers["Referer"] = referer
+            mmr.setDataSource(mediaUrl, headers)
+            val ms = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+            (ms / 1000L).coerceAtLeast(0L)
+        } catch (_: Exception) {
+            0L
+        } finally {
+            runCatching { mmr.release() }
+        }
     }
 
     private fun probeContentLength(mediaUrl: String?, referer: String?): Long? {
@@ -630,6 +809,71 @@ object VideoExtractor {
     fun isYouTubeUrl(url: String): Boolean {
         val host = Uri.parse(url).host?.lowercase().orEmpty()
         return host == "youtu.be" || host.endsWith("youtube.com") || host.endsWith("youtube-nocookie.com")
+    }
+
+    fun isTikTokUrl(url: String): Boolean {
+        val host = runCatching { Uri.parse(url).host?.lowercase().orEmpty() }.getOrDefault("")
+        return host == "tiktok.com" || host.endsWith(".tiktok.com") || host.endsWith(".tiktokv.com")
+    }
+
+    private fun isWatermarkedFormat(f: com.yausername.youtubedl_android.mapper.VideoFormat): Boolean {
+        val id = f.formatId?.lowercase().orEmpty()
+        val note = f.formatNote?.lowercase().orEmpty()
+        return id.contains("watermark") || note.contains("watermarked") ||
+            id == "download" || id.startsWith("download_")
+    }
+
+    /**
+     * Resolves TikTok mobile share short-links (vt.tiktok.com, vm.tiktok.com, tiktok.com/t/...)
+     * to canonical https://www.tiktok.com/@user/video/ID URLs and strips noisy tracking params.
+     */
+    fun resolveTikTokUrl(rawUrl: String): String {
+        val initialUri = runCatching { Uri.parse(rawUrl) }.getOrNull() ?: return rawUrl
+        val host = initialUri.host?.lowercase().orEmpty()
+        val path = initialUri.path.orEmpty()
+        val isShortLink = host == "vt.tiktok.com" ||
+            host == "vm.tiktok.com" ||
+            path.startsWith("/t/") ||
+            path.startsWith("/v/")
+
+        var current = rawUrl
+        if (isShortLink) {
+            for (hop in 0 until 6) {
+                var conn: HttpURLConnection? = null
+                try {
+                    conn = (URL(current).openConnection() as HttpURLConnection).apply {
+                        requestMethod = "GET"
+                        instanceFollowRedirects = false
+                        connectTimeout = 7000
+                        readTimeout = 7000
+                        setRequestProperty(
+                            "User-Agent",
+                            "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+                        )
+                    }
+                    val code = conn.responseCode
+                    if (code in 300..399) {
+                        val location = conn.getHeaderField("Location") ?: break
+                        current = resolveUrl(current, location) ?: break
+                    } else {
+                        break
+                    }
+                } catch (_: Exception) {
+                    break
+                } finally {
+                    conn?.disconnect()
+                }
+            }
+        }
+
+        val resolvedUri = runCatching { Uri.parse(current) }.getOrNull() ?: return current
+        val resolvedPath = resolvedUri.path.orEmpty()
+        if ((resolvedPath.contains("/video/") || resolvedPath.contains("/photo/")) &&
+            resolvedUri.host?.lowercase()?.endsWith("tiktok.com") == true
+        ) {
+            return "https://www.tiktok.com$resolvedPath"
+        }
+        return current
     }
 
     /**

@@ -65,9 +65,14 @@ import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Replay
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -78,6 +83,9 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -125,6 +133,7 @@ import com.sdm.mobile.model.DownloadTask
 import com.sdm.mobile.model.MediaKind
 import com.sdm.mobile.model.VideoInfo
 import com.sdm.mobile.model.formatSpeed
+import com.sdm.mobile.model.sanitizeFileName
 import com.sdm.mobile.storage.CookieStore
 import com.sdm.mobile.storage.StoragePreferences
 import com.sdm.mobile.ui.theme.SdmAccent
@@ -171,6 +180,19 @@ private fun SdmMainScreen() {
     val defaultPlayerLabel by StoragePreferences.defaultPlayerLabel.collectAsState()
 
     var urlInput by remember { mutableStateOf("") }
+    // Bottom nav tab: 0 = Downloads, 1 = Browser (persistent WebView kept alive across switches)
+    var mainTab by remember { mutableIntStateOf(0) }
+    var browserInitialized by remember { mutableStateOf(false) }
+    var browserIncognito by remember { mutableStateOf(false) }
+    var browserPendingUrl by remember { mutableStateOf<String?>(null) }
+
+    fun openInBrowserTab(url: String? = null, incognito: Boolean? = null) {
+        if (incognito != null) browserIncognito = incognito
+        if (!url.isNullOrBlank()) browserPendingUrl = url
+        browserInitialized = true
+        mainTab = 1
+    }
+
     // 0 = All, 1 = Active, 2 = Completed, 3 = Paused / Stopped
     var filterTab by remember { mutableIntStateOf(0) }
     var showStorageSettings by remember { mutableStateOf(false) }
@@ -179,9 +201,12 @@ private fun SdmMainScreen() {
     var showMoreMenu by remember { mutableStateOf(false) }
     var renameTarget by remember { mutableStateOf<DownloadTask?>(null) }
     var renameText by remember { mutableStateOf("") }
+    var deleteTarget by remember { mutableStateOf<DownloadTask?>(null) }
+    var deleteSourceFile by remember { mutableStateOf(false) }
 
     // Video / File quality picker modal state
     var inspectUrl by remember { mutableStateOf<String?>(null) }
+    var inspectIncognito by remember { mutableStateOf(false) }
     var inspectLoading by remember { mutableStateOf(false) }
     var inspectError by remember { mutableStateOf<String?>(null) }
     var inspectInfo by remember { mutableStateOf<VideoInfo?>(null) }
@@ -236,12 +261,13 @@ private fun SdmMainScreen() {
         }
     }
 
-    LaunchedEffect(inspectUrl, retryNonce, inspectForcePlaylist) {
+    LaunchedEffect(inspectUrl, retryNonce, inspectForcePlaylist, inspectIncognito) {
         val target = inspectUrl ?: return@LaunchedEffect
         inspectLoading = true
         inspectError = null
         inspectInfo = null
-        VideoExtractor.inspect(target, forcePlaylist = inspectForcePlaylist)
+        val cookiesPath = if (inspectIncognito) null else CookieStore.cookiesPathForUrl(target)
+        VideoExtractor.inspect(target, cookiesPath = cookiesPath, forcePlaylist = inspectForcePlaylist)
             .onSuccess {
                 inspectInfo = it
                 inspectLoading = false
@@ -285,108 +311,194 @@ private fun SdmMainScreen() {
     Scaffold(
         containerColor = SdmWindow,
         topBar = {
-            TopAppBar(
-                title = {
-                    Column {
-                        Text(
-                            text = "SDM",
-                            fontWeight = FontWeight.ExtraBold,
-                            fontSize = 19.sp,
-                            color = SdmText
-                        )
-                        Text(
-                            text = if (engineReady) "$storageFolder · ${connections}x" else "Initializing engine…",
-                            color = SdmDim,
-                            fontSize = 11.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                },
-                actions = {
-                    IconButton(onClick = {
-                        val target = VideoExtractor.extractUrl(urlInput) ?: "https://www.google.com"
-                        context.startActivity(WebSnifferActivity.createIntent(context, target))
-                    }) {
-                        Icon(Icons.Rounded.Public, contentDescription = "Built-in Browser", tint = SdmDim)
-                    }
-                    IconButton(onClick = { showStorageSettings = true }) {
-                        Icon(Icons.Rounded.Settings, contentDescription = "Settings", tint = SdmDim)
-                    }
-                    Box {
-                        IconButton(onClick = { showMoreMenu = true }) {
-                            Icon(Icons.Rounded.MoreVert, contentDescription = "More Actions", tint = SdmDim)
+            if (mainTab == 0) {
+                TopAppBar(
+                    title = {
+                        Column {
+                            Text(
+                                text = "SDM",
+                                fontWeight = FontWeight.ExtraBold,
+                                fontSize = 19.sp,
+                                color = SdmText
+                            )
+                            Text(
+                                text = if (engineReady) "$storageFolder · ${connections}x" else "Initializing engine…",
+                                color = SdmDim,
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
-                        DropdownMenu(
-                            expanded = showMoreMenu,
-                            onDismissRequest = { showMoreMenu = false },
-                            containerColor = SdmSurface
-                        ) {
-                            DropdownMenuItem(
-                                text = { Text("Pause all", color = SdmText) },
-                                leadingIcon = { Icon(Icons.Rounded.Pause, null, tint = SdmDim) },
-                                onClick = {
-                                    showMoreMenu = false
-                                    DownloadService.pauseAll(context)
-                                }
-                            )
-                            DropdownMenuItem(
-                                text = { Text("Resume all", color = SdmText) },
-                                leadingIcon = { Icon(Icons.Rounded.PlayArrow, null, tint = SdmDim) },
-                                onClick = {
-                                    showMoreMenu = false
-                                    DownloadService.resumeAll(context)
-                                }
-                            )
-                            HorizontalDivider(color = SdmBorder)
-                            DropdownMenuItem(
-                                text = { Text("Clear completed", color = SdmText) },
-                                leadingIcon = { Icon(Icons.Rounded.ClearAll, null, tint = SdmDim) },
-                                onClick = {
-                                    showMoreMenu = false
-                                    DownloadRepository.clearCompleted()
-                                }
-                            )
-                            DropdownMenuItem(
-                                text = { Text("Clear paused", color = SdmText) },
-                                leadingIcon = { Icon(Icons.Rounded.Delete, null, tint = SdmDim) },
-                                onClick = {
-                                    showMoreMenu = false
-                                    DownloadRepository.clearPaused()
-                                }
-                            )
-                            HorizontalDivider(color = SdmBorder)
-                            DropdownMenuItem(
-                                text = { Text("Update yt-dlp engine", color = SdmText) },
-                                leadingIcon = { Icon(Icons.Rounded.Refresh, null, tint = SdmAccent) },
-                                onClick = {
-                                    showMoreMenu = false
-                                    scope.launch {
-                                        Toast.makeText(context, "Updating yt-dlp…", Toast.LENGTH_SHORT).show()
-                                        val status = withContext(Dispatchers.IO) {
-                                            runCatching { YoutubeDL.getInstance().updateYoutubeDL(context) }
+                    },
+                    actions = {
+                        IconButton(onClick = {
+                            val target = VideoExtractor.extractUrl(urlInput)
+                            openInBrowserTab(url = target)
+                        }) {
+                            Icon(Icons.Rounded.Public, contentDescription = "Built-in Browser", tint = SdmDim)
+                        }
+                        IconButton(onClick = { showStorageSettings = true }) {
+                            Icon(Icons.Rounded.Settings, contentDescription = "Settings", tint = SdmDim)
+                        }
+                        Box {
+                            IconButton(onClick = { showMoreMenu = true }) {
+                                Icon(Icons.Rounded.MoreVert, contentDescription = "More Actions", tint = SdmDim)
+                            }
+                            DropdownMenu(
+                                expanded = showMoreMenu,
+                                onDismissRequest = { showMoreMenu = false },
+                                containerColor = SdmSurface
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text("Incognito browser", color = SdmText) },
+                                    leadingIcon = { Icon(Icons.Rounded.VisibilityOff, null, tint = Color(0xFFC084FC)) },
+                                    onClick = {
+                                        showMoreMenu = false
+                                        val target = VideoExtractor.extractUrl(urlInput)
+                                        openInBrowserTab(url = target, incognito = true)
+                                    }
+                                )
+                                HorizontalDivider(color = SdmBorder)
+                                DropdownMenuItem(
+                                    text = { Text("Pause all", color = SdmText) },
+                                    leadingIcon = { Icon(Icons.Rounded.Pause, null, tint = SdmDim) },
+                                    onClick = {
+                                        showMoreMenu = false
+                                        DownloadService.pauseAll(context)
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Resume all", color = SdmText) },
+                                    leadingIcon = { Icon(Icons.Rounded.PlayArrow, null, tint = SdmDim) },
+                                    onClick = {
+                                        showMoreMenu = false
+                                        DownloadService.resumeAll(context)
+                                    }
+                                )
+                                HorizontalDivider(color = SdmBorder)
+                                DropdownMenuItem(
+                                    text = { Text("Clear completed", color = SdmText) },
+                                    leadingIcon = { Icon(Icons.Rounded.ClearAll, null, tint = SdmDim) },
+                                    onClick = {
+                                        showMoreMenu = false
+                                        DownloadRepository.clearCompleted()
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Clear paused", color = SdmText) },
+                                    leadingIcon = { Icon(Icons.Rounded.Delete, null, tint = SdmDim) },
+                                    onClick = {
+                                        showMoreMenu = false
+                                        DownloadRepository.clearPaused()
+                                    }
+                                )
+                                HorizontalDivider(color = SdmBorder)
+                                DropdownMenuItem(
+                                    text = { Text("Update yt-dlp engine", color = SdmText) },
+                                    leadingIcon = { Icon(Icons.Rounded.Refresh, null, tint = SdmAccent) },
+                                    onClick = {
+                                        showMoreMenu = false
+                                        scope.launch {
+                                            Toast.makeText(context, "Updating yt-dlp…", Toast.LENGTH_SHORT).show()
+                                            val status = withContext(Dispatchers.IO) {
+                                                runCatching { YoutubeDL.getInstance().updateYoutubeDL(context) }
+                                            }
+                                            val msg = status.fold(
+                                                onSuccess = { "yt-dlp update: $it" },
+                                                onFailure = { "Update failed: ${it.message}" }
+                                            )
+                                            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                                         }
-                                        val msg = status.fold(
-                                            onSuccess = { "yt-dlp update: $it" },
-                                            onFailure = { "Update failed: ${it.message}" }
-                                        )
-                                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                    }
+                                )
+                            }
+                        }
+                    },
+                    colors = TopAppBarDefaults.topAppBarColors(containerColor = SdmSurface)
+                )
+            }
+        },
+        bottomBar = {
+            NavigationBar(
+                containerColor = SdmSurface,
+                tonalElevation = 0.dp
+            ) {
+                NavigationBarItem(
+                    selected = mainTab == 0,
+                    onClick = { mainTab = 0 },
+                    icon = {
+                        BadgedBox(
+                            badge = {
+                                if (activeTasks.isNotEmpty()) {
+                                    Badge(containerColor = SdmAccent, contentColor = Color.White) {
+                                        Text("${activeTasks.size}", fontSize = 10.sp)
                                     }
                                 }
-                            )
+                            }
+                        ) {
+                            Icon(Icons.Rounded.Download, contentDescription = "Downloads")
                         }
-                    }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = SdmSurface)
-            )
+                    },
+                    label = { Text("Downloads", fontSize = 12.sp) },
+                    colors = NavigationBarItemDefaults.colors(
+                        selectedIconColor = SdmAccent,
+                        selectedTextColor = SdmAccent,
+                        indicatorColor = SdmAccent.copy(alpha = 0.16f),
+                        unselectedIconColor = SdmDim,
+                        unselectedTextColor = SdmDim
+                    )
+                )
+                val browserAccent = if (browserIncognito) Color(0xFFC084FC) else SdmAccent
+                NavigationBarItem(
+                    selected = mainTab == 1,
+                    onClick = { openInBrowserTab() },
+                    icon = {
+                        Icon(
+                            imageVector = if (browserIncognito) Icons.Rounded.VisibilityOff else Icons.Rounded.Public,
+                            contentDescription = "Browser"
+                        )
+                    },
+                    label = { Text(if (browserIncognito) "Incognito" else "Browser", fontSize = 12.sp) },
+                    colors = NavigationBarItemDefaults.colors(
+                        selectedIconColor = browserAccent,
+                        selectedTextColor = browserAccent,
+                        indicatorColor = browserAccent.copy(alpha = 0.16f),
+                        unselectedIconColor = SdmDim,
+                        unselectedTextColor = SdmDim
+                    )
+                )
+            }
         }
     ) { innerPadding ->
-        Column(
+        Box(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
-                .padding(horizontal = 16.dp, vertical = 14.dp)
         ) {
+            if (browserInitialized) {
+                SdmBrowserPane(
+                    visible = mainTab == 1,
+                    incognito = browserIncognito,
+                    pendingUrl = browserPendingUrl,
+                    onPendingUrlConsumed = { browserPendingUrl = null },
+                    onIncognitoChange = { browserIncognito = it },
+                    onInspectUrl = { url, isIncog ->
+                        inspectIncognito = isIncog
+                        inspectForcePlaylist = false
+                        inspectUrl = url
+                    },
+                    onSwitchToDownloads = { mainTab = 0 },
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
+
+            if (mainTab == 0) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(SdmWindow)
+                        .padding(horizontal = 16.dp, vertical = 14.dp)
+                ) {
             // Live Speed Dashboard Card (matching SDM desktop sidebar speed card)
             SpeedDashboardCard(
                 totalSpeedText = formatSpeed(totalSpeedBps),
@@ -436,6 +548,7 @@ private fun SdmMainScreen() {
                     onClick = {
                         val cleaned = VideoExtractor.extractUrl(urlInput)
                         if (cleaned != null) {
+                            inspectIncognito = false
                             inspectForcePlaylist = false
                             inspectUrl = cleaned
                         } else {
@@ -544,16 +657,25 @@ private fun SdmMainScreen() {
                                 Toast.makeText(context, "Link copied", Toast.LENGTH_SHORT).show()
                             },
                             onRemove = {
-                                if (task.status == DownloadStatus.DOWNLOADING ||
-                                    task.status == DownloadStatus.RESUMING ||
-                                    task.status == DownloadStatus.QUEUED
+                                if (task.status == DownloadStatus.COMPLETED &&
+                                    (!task.outputUri.isNullOrBlank() || !task.outputPath.isNullOrBlank())
                                 ) {
-                                    DownloadService.cancel(context, task.id)
+                                    deleteSourceFile = false
+                                    deleteTarget = task
+                                } else {
+                                    if (task.status == DownloadStatus.DOWNLOADING ||
+                                        task.status == DownloadStatus.RESUMING ||
+                                        task.status == DownloadStatus.QUEUED
+                                    ) {
+                                        DownloadService.cancel(context, task.id)
+                                    }
+                                    DownloadRepository.remove(task.id)
                                 }
-                                DownloadRepository.remove(task.id)
                             }
                         )
                     }
+                }
+            }
                 }
             }
         }
@@ -572,12 +694,16 @@ private fun SdmMainScreen() {
                 videoInfo = inspectInfo,
                 onRetry = { retryNonce++ },
                 onSignIn = {
-                    loginLauncher.launch(CookieLoginActivity.createIntent(context, inspectUrl.orEmpty()))
+                    if (inspectIncognito) {
+                        Toast.makeText(context, "Exit Incognito mode to save login cookies", Toast.LENGTH_SHORT).show()
+                    } else {
+                        loginLauncher.launch(CookieLoginActivity.createIntent(context, inspectUrl.orEmpty()))
+                    }
                 },
                 onOpenBrowser = {
                     val target = inspectUrl.orEmpty()
                     inspectUrl = null
-                    context.startActivity(WebSnifferActivity.createIntent(context, target))
+                    openInBrowserTab(url = target)
                 },
                 onLoadPlaylist = { inspectForcePlaylist = true },
                 onDismiss = {
@@ -604,28 +730,138 @@ private fun SdmMainScreen() {
                     inspectForcePlaylist = false
                     urlInput = ""
                 },
-                onDownload = { video, quality, chosenName ->
+                onDownload = { video, quality, chosenName, clipRange ->
+                    val label = if (clipRange != null) {
+                        "${quality.label} · ${clipRange.formatLabel()}"
+                    } else {
+                        quality.label
+                    }
+                    val resolvedDirectName = if (quality.directUrl != null) {
+                        "${sanitizeFileName(chosenName)}.${quality.ext}"
+                    } else {
+                        video.directFileName
+                    }
                     val task = DownloadTask(
                         url = quality.directUrl ?: video.url,
                         title = chosenName,
                         extractor = video.extractor,
                         thumbnailUrl = video.thumbnailUrl,
-                        qualityLabel = quality.label,
+                        qualityLabel = label,
                         formatSelector = quality.formatSelector,
                         isAudioOnly = quality.isAudioOnly,
                         isDirectFile = quality.isDirectFile,
-                        directFileName = video.directFileName,
+                        directFileName = resolvedDirectName,
                         customFileName = chosenName,
                         mimeType = video.mimeType,
                         refererUrl = video.refererUrl,
-                        mediaKind = video.mediaKind
+                        mediaKind = video.mediaKind,
+                        clipStartSec = clipRange?.startSec,
+                        clipEndSec = clipRange?.endSec
                     )
                     DownloadService.enqueue(context, task)
+                    val toastMsg = if (clipRange != null) {
+                        "Downloading clip (${clipRange.formatLabel()})…"
+                    } else {
+                        "Downloading ${quality.label}…"
+                    }
+                    Toast.makeText(context, toastMsg, Toast.LENGTH_SHORT).show()
                     inspectUrl = null
                     urlInput = ""
                 }
             )
         }
+    }
+
+    val targetToDelete = deleteTarget
+    if (targetToDelete != null) {
+        AlertDialog(
+            onDismissRequest = { deleteTarget = null },
+            containerColor = SdmSurface,
+            title = {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Rounded.Delete, contentDescription = null, tint = SdmError)
+                    Spacer(Modifier.width(8.dp))
+                    Text("Delete Download", color = SdmText, fontWeight = FontWeight.Bold)
+                }
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Remove \"${targetToDelete.title}\" from SDM downloads?",
+                        color = SdmText,
+                        fontSize = 13.sp,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(SdmSurfaceAlt)
+                            .clickable { deleteSourceFile = !deleteSourceFile }
+                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Checkbox(
+                            checked = deleteSourceFile,
+                            onCheckedChange = { deleteSourceFile = it },
+                            colors = CheckboxDefaults.colors(
+                                checkedColor = SdmError,
+                                uncheckedColor = SdmDim
+                            )
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Delete source file from device too",
+                                color = SdmText,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                            val pathHint = targetToDelete.outputPath.orEmpty()
+                            if (pathHint.isNotBlank()) {
+                                Text(
+                                    text = pathHint,
+                                    color = SdmDim,
+                                    fontSize = 11.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        if (deleteSourceFile) {
+                            val deleted = StoragePreferences.deleteSavedFile(
+                                context,
+                                targetToDelete.outputUri,
+                                targetToDelete.outputPath
+                            )
+                            Toast.makeText(
+                                context,
+                                if (deleted) "Deleted from SDM & device" else "Removed from SDM (file not found on device)",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        } else {
+                            Toast.makeText(context, "Removed from SDM history", Toast.LENGTH_SHORT).show()
+                        }
+                        DownloadRepository.remove(targetToDelete.id)
+                        deleteTarget = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = SdmError)
+                ) {
+                    Text(if (deleteSourceFile) "Delete File" else "Remove")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteTarget = null }) {
+                    Text("Cancel", color = SdmDim)
+                }
+            }
+        )
     }
 
     val targetToRename = renameTarget

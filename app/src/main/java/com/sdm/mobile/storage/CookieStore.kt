@@ -84,6 +84,11 @@ object CookieStore {
                 "https://x.com/",
                 "https://twitter.com/"
             )
+            "tiktok.com" -> listOf(
+                "https://www.tiktok.com/",
+                "https://m.tiktok.com/",
+                "https://tiktok.com/"
+            )
             else -> listOf(pageUrl, "https://www.$key/", "https://$key/")
         }
 

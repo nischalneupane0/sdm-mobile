@@ -20,12 +20,14 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.InsertDriveFile
 import androidx.compose.material.icons.rounded.Android
 import androidx.compose.material.icons.rounded.Audiotrack
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCut
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Edit
@@ -47,7 +49,11 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.RangeSlider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -64,15 +70,20 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
+import com.sdm.mobile.model.ClipRange
 import com.sdm.mobile.model.MediaKind
 import com.sdm.mobile.model.PlaylistEntry
 import com.sdm.mobile.model.VideoInfo
 import com.sdm.mobile.model.VideoQuality
 import com.sdm.mobile.model.formatDuration
+import com.sdm.mobile.model.formatTimestamp
+import com.sdm.mobile.model.parseTimestamp
+import kotlin.math.roundToLong
 import com.sdm.mobile.storage.CookieStore
 import com.sdm.mobile.storage.StoragePreferences
 import com.sdm.mobile.ui.theme.SdmAccent
@@ -98,11 +109,20 @@ fun QualityPickerCard(
     onOpenBrowser: () -> Unit,
     onLoadPlaylist: () -> Unit = {},
     onDismiss: () -> Unit,
-    onDownload: (VideoInfo, VideoQuality, String) -> Unit,
+    onDownload: (VideoInfo, VideoQuality, String, ClipRange?) -> Unit,
     onDownloadPlaylist: (VideoInfo, List<PlaylistEntry>, VideoQuality) -> Unit = { _, _, _ -> }
 ) {
     var selectedIdx by remember(videoInfo) { mutableIntStateOf(0) }
     var fileName by remember(videoInfo) { mutableStateOf(videoInfo?.title.orEmpty()) }
+    var trimEnabled by remember(videoInfo) { mutableStateOf(false) }
+    var startText by remember(videoInfo) { mutableStateOf("0:00") }
+    var endText by remember(videoInfo) {
+        mutableStateOf(formatTimestamp(videoInfo?.durationSec ?: 0L))
+    }
+    var sliderRange by remember(videoInfo) {
+        val maxF = (videoInfo?.durationSec ?: 0L).coerceAtLeast(1L).toFloat()
+        mutableStateOf(0f..maxF)
+    }
     val selectedEntries = remember(videoInfo) {
         mutableStateMapOf<String, Boolean>().apply {
             videoInfo?.playlistEntries?.forEach { put(it.id, true) }
@@ -446,13 +466,199 @@ fun QualityPickerCard(
                         modifier = Modifier.fillMaxWidth()
                     )
 
+                    val supportsClip = !videoInfo.isPlaylist &&
+                        (videoInfo.mediaKind == MediaKind.VIDEO || videoInfo.mediaKind == MediaKind.AUDIO) &&
+                        videoInfo.durationSec > 0L
+                    val maxDuration = videoInfo.durationSec
+                    val parsedStart = parseTimestamp(startText)
+                    val parsedEnd = parseTimestamp(endText)
+                    val clipError: String? = if (!supportsClip || !trimEnabled) {
+                        null
+                    } else when {
+                        parsedStart == null -> "Invalid start time (use MM:SS or HH:MM:SS)"
+                        parsedEnd == null -> "Invalid end time (use MM:SS or HH:MM:SS)"
+                        parsedStart < 0L -> "Start time cannot be negative"
+                        parsedStart >= maxDuration -> "Start time must be less than ${formatTimestamp(maxDuration)}"
+                        parsedEnd > maxDuration -> "End time cannot exceed video length (${formatTimestamp(maxDuration)})"
+                        parsedEnd <= parsedStart -> "End time must be after start time"
+                        else -> null
+                    }
+                    val validClipRange: ClipRange? =
+                        if (supportsClip && trimEnabled && clipError == null && parsedStart != null && parsedEnd != null) {
+                            if (parsedStart == 0L && parsedEnd == maxDuration) null
+                            else ClipRange(parsedStart, parsedEnd)
+                        } else null
+
+                    if (supportsClip) {
+                        Spacer(Modifier.height(10.dp))
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(SdmSurfaceAlt)
+                                .border(
+                                    width = 1.dp,
+                                    color = when {
+                                        clipError != null -> SdmError.copy(alpha = 0.7f)
+                                        trimEnabled -> SdmAccent.copy(alpha = 0.5f)
+                                        else -> SdmBorder
+                                    },
+                                    shape = RoundedCornerShape(12.dp)
+                                )
+                                .padding(horizontal = 12.dp, vertical = 8.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { trimEnabled = !trimEnabled },
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.ContentCut,
+                                    contentDescription = null,
+                                    tint = if (trimEnabled) SdmAccent else SdmDim,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "Download Portion (Trim)",
+                                        color = SdmText,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    val sub = if (trimEnabled && clipError == null && parsedStart != null && parsedEnd != null) {
+                                        "Clip: ${formatTimestamp(parsedEnd - parsedStart)} · Max: ${formatTimestamp(maxDuration)}"
+                                    } else {
+                                        "Select start & end time · Max: ${formatTimestamp(maxDuration)}"
+                                    }
+                                    Text(
+                                        text = sub,
+                                        color = SdmDim,
+                                        fontSize = 11.sp
+                                    )
+                                }
+                                Switch(
+                                    checked = trimEnabled,
+                                    onCheckedChange = { trimEnabled = it },
+                                    colors = SwitchDefaults.colors(
+                                        checkedThumbColor = Color.White,
+                                        checkedTrackColor = SdmAccent,
+                                        uncheckedThumbColor = SdmDim,
+                                        uncheckedTrackColor = SdmSurface
+                                    )
+                                )
+                            }
+
+                            if (trimEnabled) {
+                                Spacer(Modifier.height(4.dp))
+                                RangeSlider(
+                                    value = sliderRange,
+                                    onValueChange = { range ->
+                                        val s = range.start.roundToLong()
+                                            .coerceIn(0L, (maxDuration - 1L).coerceAtLeast(0L))
+                                        val e = range.endInclusive.roundToLong()
+                                            .coerceIn((s + 1L).coerceAtMost(maxDuration), maxDuration)
+                                        sliderRange = s.toFloat()..e.toFloat()
+                                        startText = formatTimestamp(s)
+                                        endText = formatTimestamp(e)
+                                    },
+                                    valueRange = 0f..maxDuration.toFloat(),
+                                    colors = SliderDefaults.colors(
+                                        thumbColor = SdmAccent,
+                                        activeTrackColor = SdmAccent,
+                                        inactiveTrackColor = SdmBorder
+                                    ),
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    OutlinedTextField(
+                                        value = startText,
+                                        onValueChange = { input ->
+                                            val filtered = input.filter { it.isDigit() || it == ':' }.take(8)
+                                            startText = filtered
+                                            val s = parseTimestamp(filtered)
+                                            val e = parseTimestamp(endText)
+                                            if (s != null && s in 0L until maxDuration) {
+                                                val clampedEnd = (e ?: maxDuration)
+                                                    .coerceIn((s + 1L).coerceAtMost(maxDuration), maxDuration)
+                                                sliderRange = s.toFloat()..clampedEnd.toFloat()
+                                            }
+                                        },
+                                        label = { Text("From", fontSize = 11.sp) },
+                                        placeholder = { Text("0:00", fontSize = 12.sp) },
+                                        isError = parsedStart == null || parsedStart < 0L || parsedStart >= maxDuration,
+                                        singleLine = true,
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii),
+                                        shape = RoundedCornerShape(10.dp),
+                                        colors = OutlinedTextFieldDefaults.colors(
+                                            focusedBorderColor = SdmAccent,
+                                            unfocusedBorderColor = SdmBorder,
+                                            errorBorderColor = SdmError,
+                                            focusedContainerColor = SdmSurface,
+                                            unfocusedContainerColor = SdmSurface
+                                        ),
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    OutlinedTextField(
+                                        value = endText,
+                                        onValueChange = { input ->
+                                            val filtered = input.filter { it.isDigit() || it == ':' }.take(8)
+                                            endText = filtered
+                                            val e = parseTimestamp(filtered)
+                                            val s = parseTimestamp(startText)
+                                            if (e != null && e in 1L..maxDuration) {
+                                                val clampedStart = (s ?: 0L)
+                                                    .coerceIn(0L, (e - 1L).coerceAtLeast(0L))
+                                                sliderRange = clampedStart.toFloat()..e.toFloat()
+                                            }
+                                        },
+                                        label = { Text("To (max ${formatTimestamp(maxDuration)})", fontSize = 11.sp) },
+                                        placeholder = { Text(formatTimestamp(maxDuration), fontSize = 12.sp) },
+                                        isError = parsedEnd == null || parsedEnd > maxDuration || (parsedStart != null && parsedEnd <= parsedStart),
+                                        singleLine = true,
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii),
+                                        shape = RoundedCornerShape(10.dp),
+                                        colors = OutlinedTextFieldDefaults.colors(
+                                            focusedBorderColor = SdmAccent,
+                                            unfocusedBorderColor = SdmBorder,
+                                            errorBorderColor = SdmError,
+                                            focusedContainerColor = SdmSurface,
+                                            unfocusedContainerColor = SdmSurface
+                                        ),
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+
+                                if (clipError != null) {
+                                    Spacer(Modifier.height(6.dp))
+                                    Text(
+                                        text = clipError,
+                                        color = SdmError,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                }
+                            }
+                        }
+                    }
+
                     Spacer(Modifier.height(12.dp))
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = if (videoInfo.isDirectFile) "Download Method" else "Available Qualities",
+                            text = when {
+                                videoInfo.qualities.any { it.directUrl != null } -> "Videos Found on Page"
+                                videoInfo.isDirectFile -> "Download Method"
+                                else -> "Available Qualities"
+                            },
                             color = SdmDim,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
@@ -479,7 +685,7 @@ fun QualityPickerCard(
                         modifier = Modifier
                             .fillMaxWidth()
                             .weight(1f, fill = false)
-                            .heightIn(max = 280.dp),
+                            .heightIn(max = if (trimEnabled) 180.dp else 280.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         itemsIndexed(videoInfo.qualities) { index, q ->
@@ -547,12 +753,12 @@ fun QualityPickerCard(
                     val chosen = videoInfo.qualities.getOrNull(selectedIdx)
                     Button(
                         onClick = {
-                            if (chosen != null) {
+                            if (chosen != null && clipError == null) {
                                 val finalName = fileName.trim().ifBlank { videoInfo.title }
-                                onDownload(videoInfo, chosen, finalName)
+                                onDownload(videoInfo, chosen, finalName, validClipRange)
                             }
                         },
-                        enabled = chosen != null,
+                        enabled = chosen != null && clipError == null,
                         colors = ButtonDefaults.buttonColors(containerColor = SdmAccent),
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier
@@ -561,8 +767,13 @@ fun QualityPickerCard(
                     ) {
                         Icon(Icons.Rounded.Download, contentDescription = null)
                         Spacer(Modifier.width(8.dp))
+                        val btnLabel = when {
+                            chosen == null -> "Download"
+                            validClipRange != null -> "Download Clip (${validClipRange.formatLabel()})"
+                            else -> "Download ${chosen.label}"
+                        }
                         Text(
-                            text = if (chosen != null) "Download ${chosen.label}" else "Download",
+                            text = btnLabel,
                             fontWeight = FontWeight.SemiBold,
                             style = MaterialTheme.typography.labelLarge
                         )

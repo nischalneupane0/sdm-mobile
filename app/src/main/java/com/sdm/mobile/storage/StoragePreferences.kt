@@ -145,6 +145,46 @@ object StoragePreferences {
         return saveToPublicDownloads(context, source, exportName, mime)
     }
 
+    /**
+     * Deletes a previously exported file from the device (supports MediaStore, SAF DocumentFile, and File paths).
+     */
+    fun deleteSavedFile(context: Context, outputUri: String?, outputPath: String?): Boolean {
+        if (!outputUri.isNullOrBlank()) {
+            val uri = runCatching { Uri.parse(outputUri) }.getOrNull()
+            if (uri != null) {
+                when (uri.scheme?.lowercase()) {
+                    "content" -> {
+                        val deletedViaDoc = runCatching {
+                            DocumentFile.fromSingleUri(context, uri)?.let { doc ->
+                                doc.exists() && doc.delete()
+                            } == true
+                        }.getOrDefault(false)
+                        if (deletedViaDoc) return true
+
+                        val deletedViaResolver = runCatching {
+                            context.contentResolver.delete(uri, null, null) > 0
+                        }.getOrDefault(false)
+                        if (deletedViaResolver) return true
+                    }
+                    "file" -> {
+                        val path = uri.path
+                        if (!path.isNullOrBlank()) {
+                            val deleted = runCatching { File(path).delete() }.getOrDefault(false)
+                            if (deleted) return true
+                        }
+                    }
+                }
+            }
+        }
+        if (!outputPath.isNullOrBlank()) {
+            val f = File(outputPath)
+            if (f.exists()) {
+                return runCatching { f.delete() }.getOrDefault(false)
+            }
+        }
+        return false
+    }
+
     private fun resolveExportFileName(sourceName: String, customName: String?): String {
         val cleaned = customName?.let(::sanitizeFileName)?.takeIf { it.isNotBlank() } ?: return sourceName
         val srcExt = sourceName.substringAfterLast('.', "")
