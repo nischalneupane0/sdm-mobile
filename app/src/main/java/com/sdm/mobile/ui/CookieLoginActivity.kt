@@ -127,8 +127,10 @@ class CookieLoginActivity : ComponentActivity() {
                                     settings.domStorageEnabled = true
                                     settings.allowFileAccess = false
                                     settings.allowContentAccess = false
+                                    val realModel = Build.MODEL.ifBlank { "Android" }
+                                    val realAndroid = Build.VERSION.RELEASE.ifBlank { "14" }
                                     settings.userAgentString =
-                                        "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+                                        "Mozilla/5.0 (Linux; Android $realAndroid; $realModel) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
                                     webChromeClient = object : WebChromeClient() {
                                         override fun onProgressChanged(view: WebView?, newProgress: Int) {
                                             loadProgress = newProgress
