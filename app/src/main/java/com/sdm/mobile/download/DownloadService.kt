@@ -41,9 +41,11 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import java.io.File
+import java.io.FileOutputStream
 import java.io.RandomAccessFile
 import java.net.HttpURLConnection
 import java.net.URL
+import java.nio.ByteBuffer
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicInteger
@@ -240,10 +242,29 @@ class DownloadService : Service() {
                         )
                     }
 
-                    val downloadedFile = if (task.isDirectFile && !task.hasClipRange) {
-                        downloadDirectResumable(task, workDir)
-                    } else {
-                        downloadWithYtDlp(task, workDir)
+                    val downloadedFile = when {
+                        task.isDirectFile && !task.hasClipRange -> {
+                            downloadDirectResumable(task, workDir)
+                        }
+                        task.isDirectFile && task.hasClipRange -> {
+                            val raw = downloadDirectResumable(task, workDir)
+                            trimOrRemuxIfNeeded(task, raw, workDir)
+                        }
+                        !task.directVideoUrl.isNullOrBlank() -> {
+                            val fastAttempt = runCatching {
+                                downloadDirectStreamPair(task, task.directVideoUrl, task.directAudioUrl, workDir)
+                            }
+                            if (fastAttempt.isSuccess) {
+                                fastAttempt.getOrThrow()
+                            } else {
+                                if (pausedByUser.contains(task.id)) throw CancellationException("Paused by user")
+                                Log.w(TAG, "Fast direct stream path failed (${fastAttempt.exceptionOrNull()?.message}), falling back to yt-dlp")
+                                downloadWithYtDlp(task, workDir)
+                            }
+                        }
+                        else -> {
+                            downloadWithYtDlp(task, workDir)
+                        }
                     }
 
                     val latestTask = DownloadRepository.get(task.id) ?: task
@@ -307,13 +328,35 @@ class DownloadService : Service() {
 
     private suspend fun downloadWithYtDlp(task: DownloadTask, workDir: File): File {
         SdmApp.engineReady.first { it }
+
+        // If this task requests a merged video+audio stream (e.g. playlist item or expired fast URL),
+        // resolve fresh CDN URLs once via VideoExtractor and download + mux natively at full 32x speed.
+        if (!task.isAudioOnly && !VideoExtractor.isTikTokUrl(task.url) && task.formatSelector.contains("+")) {
+            val fresh = runCatching {
+                VideoExtractor.inspect(task.url, bypassCache = true).getOrNull()
+            }.getOrNull()
+            val matched = fresh?.qualities?.firstOrNull { q ->
+                !q.isAudioOnly && !q.directUrl.isNullOrBlank() &&
+                    (q.formatSelector == task.formatSelector || q.label == task.qualityLabel)
+            } ?: fresh?.qualities?.firstOrNull { !it.isAudioOnly && !it.directUrl.isNullOrBlank() }
+
+            if (matched?.directUrl != null) {
+                val fastAttempt = runCatching {
+                    downloadDirectStreamPair(task, matched.directUrl, matched.audioUrl, workDir)
+                }
+                if (fastAttempt.isSuccess) return fastAttempt.getOrThrow()
+                if (pausedByUser.contains(task.id)) throw CancellationException("Paused by user")
+                Log.w(TAG, "Resolved stream pair failed (${fastAttempt.exceptionOrNull()?.message}), falling back to yt-dlp")
+            }
+        }
+
         val cachedInfoJson = workDir.listFiles()
             ?.firstOrNull { it.isFile && it.name.endsWith(".info.json") && System.currentTimeMillis() - it.lastModified() < 2L * 60L * 60L * 1000L }
 
         if (cachedInfoJson != null) {
             // Fast resume path: load cached info.json to skip webpage scraping & QuickJS completely (~0.5s resume)
             val fastResult = runCatching { executeYtDlpAttempt(task, workDir, loadInfoJson = cachedInfoJson) }
-            if (fastResult.isSuccess) return fastResult.getOrThrow()
+            if (fastResult.isSuccess) return trimOrRemuxIfNeeded(task, fastResult.getOrThrow(), workDir)
             if (pausedByUser.contains(task.id)) throw CancellationException("Paused by user")
             // Cached CDN URL likely expired — delete stale info.json and fall back to fresh extraction
             cachedInfoJson.delete()
@@ -336,14 +379,134 @@ class DownloadService : Service() {
                         tikTokApiHost = host
                     )
                 }
-                if (attempt.isSuccess) return attempt.getOrThrow()
+                if (attempt.isSuccess) return trimOrRemuxIfNeeded(task, attempt.getOrThrow(), workDir)
                 lastError = attempt.exceptionOrNull()
                 if (pausedByUser.contains(task.id)) throw CancellationException("Paused by user")
             }
             throw lastError ?: IllegalStateException("TikTok download failed")
         }
 
-        return executeYtDlpAttempt(task, workDir, loadInfoJson = null)
+        val rawFile = executeYtDlpAttempt(task, workDir, loadInfoJson = null)
+        return trimOrRemuxIfNeeded(task, rawFile, workDir)
+    }
+
+    private fun trimOrRemuxIfNeeded(task: DownloadTask, inputFile: File, workDir: File): File {
+        val needsRemux = inputFile.extension.equals("ts", ignoreCase = true)
+        if (!task.hasClipRange && !needsRemux) return inputFile
+
+        DownloadRepository.update(task.id) {
+            it.copy(status = DownloadStatus.MERGING, speedBps = 0L, speedText = "", etaText = "")
+        }
+        updateNotificationThrottled(task.id, task.title, 99, "", "", isMerging = true)
+
+        val outExt = if (task.isAudioOnly) "m4a" else "mp4"
+        val outFile = File(workDir, "${inputFile.nameWithoutExtension}_muxed.$outExt")
+        return runCatching {
+            val muxed = NativeMediaMuxer.mux(
+                videoFile = inputFile,
+                audioFile = null,
+                outputFile = outFile,
+                clipStartSec = task.clipStartSec,
+                clipEndSec = task.clipEndSec
+            )
+            if (muxed != inputFile) inputFile.delete()
+            muxed
+        }.getOrElse { err ->
+            Log.w(TAG, "Native trim/remux skipped (${err.message}); returning original file")
+            outFile.delete()
+            inputFile
+        }
+    }
+
+    /**
+     * Downloads direct video (+ optional separate audio) CDN streams in parallel using
+     * persistent Keep-Alive multi-connection HTTP range workers, then muxes instantaneously
+     * with Android's native MediaMuxer (zero FFmpeg overhead).
+     */
+    private suspend fun downloadDirectStreamPair(
+        task: DownloadTask,
+        videoUrl: String,
+        audioUrl: String?,
+        workDir: File
+    ): File {
+        val totalWorkers = StoragePreferences.connections.value.coerceIn(4, 32)
+        val hasSeparateAudio = !audioUrl.isNullOrBlank() && !task.isAudioOnly
+
+        if (!hasSeparateAudio) {
+            val ext = if (task.isAudioOnly) "m4a" else "mp4"
+            val rawOut = File(workDir, "stream_single.$ext")
+            val downloaded = AtomicLong(0L)
+            val totalKnown = AtomicLong(0L)
+            val tracker = ProgressTracker(task.id, task.title, downloaded, totalKnown)
+            downloadHttpFileResumable(
+                url = videoUrl,
+                outFile = rawOut,
+                chunkLog = File(workDir, "done_chunks_v.txt"),
+                workers = totalWorkers,
+                refererUrl = task.refererUrl ?: task.url,
+                downloadedCounter = downloaded,
+                totalCounter = totalKnown,
+                onProgress = { tracker.report() }
+            )
+            return trimOrRemuxIfNeeded(task, rawOut, workDir)
+        }
+
+        val videoFile = File(workDir, "stream_video.part")
+        val audioFile = File(workDir, "stream_audio.part")
+        val downloaded = AtomicLong(0L)
+        val totalKnown = AtomicLong(0L)
+        val tracker = ProgressTracker(task.id, task.title, downloaded, totalKnown)
+
+        val videoWorkers = (totalWorkers - 4).coerceAtLeast(4)
+        val audioWorkers = 4
+
+        coroutineScope {
+            val vJob = async(Dispatchers.IO) {
+                downloadHttpFileResumable(
+                    url = videoUrl,
+                    outFile = videoFile,
+                    chunkLog = File(workDir, "done_chunks_v.txt"),
+                    workers = videoWorkers,
+                    refererUrl = task.refererUrl ?: task.url,
+                    downloadedCounter = downloaded,
+                    totalCounter = totalKnown,
+                    onProgress = { tracker.report() }
+                )
+            }
+            val aJob = async(Dispatchers.IO) {
+                downloadHttpFileResumable(
+                    url = audioUrl!!,
+                    outFile = audioFile,
+                    chunkLog = File(workDir, "done_chunks_a.txt"),
+                    workers = audioWorkers,
+                    refererUrl = task.refererUrl ?: task.url,
+                    downloadedCounter = downloaded,
+                    totalCounter = totalKnown,
+                    onProgress = { tracker.report() }
+                )
+            }
+            vJob.await()
+            aJob.await()
+        }
+
+        if (pausedByUser.contains(task.id)) throw CancellationException("Paused by user")
+
+        DownloadRepository.update(task.id) {
+            it.copy(status = DownloadStatus.MERGING, progress = 0.99f, speedBps = 0L, speedText = "", etaText = "")
+        }
+        updateNotificationThrottled(task.id, task.title, 99, "", "", isMerging = true)
+
+        val outFile = File(workDir, "merged_output.mp4")
+        val muxed = NativeMediaMuxer.mux(
+            videoFile = videoFile,
+            audioFile = audioFile,
+            outputFile = outFile,
+            clipStartSec = task.clipStartSec,
+            clipEndSec = task.clipEndSec
+        )
+        videoFile.delete()
+        audioFile.delete()
+        return muxed
     }
 
     private fun executeYtDlpAttempt(
@@ -355,9 +518,9 @@ class DownloadService : Service() {
     ): File {
         val conns = StoragePreferences.connections.value.coerceIn(4, 32)
         val ariaPerServer = conns.coerceAtMost(16)
-        val ariaArgs = "aria2c:-x $ariaPerServer -s $conns -k 1M --continue=true " +
+        val ariaArgs = "aria2c:-x $ariaPerServer -s $conns -k 1M --min-split-size=1M --continue=true " +
             "--always-resume=true --allow-overwrite=true --auto-save-interval=1 " +
-            "--file-allocation=none --disk-cache=32M --disable-ipv6=true " +
+            "--file-allocation=none --disk-cache=64M --disable-ipv6=true " +
             "--enable-http-pipelining=true --stream-piece-selector=geom " +
             "--optimize-concurrent-downloads=true --http-accept-gzip=true " +
             "--max-download-limit=0 --max-overall-download-limit=0 " +
@@ -381,7 +544,7 @@ class DownloadService : Service() {
             }
             addOption("--retries", "5")
             addOption("--fragment-retries", "5")
-            addOption("--buffer-size", "256K")
+            addOption("--buffer-size", "512K")
             addOption("--http-chunk-size", "10M")
             addOption("--concurrent-fragments", conns.toString())
             SdmApp.ytDlpCacheDir?.let { addOption("--cache-dir", it) }
@@ -411,43 +574,26 @@ class DownloadService : Service() {
                 addOption("--cookies", cookies)
             }
             if (task.formatSelector.isNotBlank() && task.formatSelector != "direct") {
-                addOption("-f", task.formatSelector)
+                // Without bundled FFmpeg, ensure yt-dlp fallback picks a single muxed stream (or audio-only)
+                val safeSelector = if (task.isAudioOnly) {
+                    "bestaudio[ext=m4a]/bestaudio/best"
+                } else if (task.formatSelector.contains("+")) {
+                    "best[ext=mp4]/best"
+                } else {
+                    task.formatSelector
+                }
+                addOption("-f", safeSelector)
             }
-            addOption("-o", File(workDir, "%(title).120B.%(ext)s").absolutePath)
+            addOption("-o", File(workDir, "%(title).240B.%(ext)s").absolutePath)
 
-            if (task.hasClipRange) {
-                val startStr = formatYtDlpTimestamp(task.clipStartSec!!)
-                val endStr = formatYtDlpTimestamp(task.clipEndSec!!)
-                // Use yt-dlp's built-in ffmpeg section downloader (aria2c does not support time-range clipping)
-                addOption("--download-sections", "*$startStr-$endStr")
-            } else if (!VideoExtractor.isTikTokUrl(task.url)) {
+            if (!VideoExtractor.isTikTokUrl(task.url)) {
                 // TikTok CDNs often reject 16-32 parallel aria2c connections with 403; use yt-dlp's native downloader for TikTok
                 addOption("--downloader", "aria2c")
                 addOption("--downloader-args", ariaArgs)
             }
 
-            if (task.isAudioOnly) {
-                addOption("-x")
-                addOption("--audio-format", "mp3")
-                addOption("--audio-quality", "0")
-            } else {
-                // Always prioritize MAXIMUM resolution & fps first, then hardware-friendly codecs
-                // (H.264/H.265/VP9 + AAC) and instant-seek MP4 muxing.
+            if (!task.isAudioOnly) {
                 addOption("-S", "res,fps,vcodec:h264,vcodec:h265,vcodec:vp9,acodec:aac,ext:mp4:m4a")
-                addOption("--merge-output-format", "mp4")
-                addOption("--remux-video", "mp4")
-                addOption(
-                    "--postprocessor-args",
-                    "Merger+ffmpeg_i:-fflags +genpts"
-                )
-                addOption(
-                    "--postprocessor-args",
-                    "Merger+ffmpeg_o:-movflags +faststart -avoid_negative_ts make_zero -max_interleave_delta 0"
-                )
-                addOption(
-                    "--postprocessor-args",
-                    "VideoRemuxer+ffmpeg_o:-movflags +faststart -avoid_negative_ts make_zero -max_interleave_delta 0"
-                )
             }
         }
 
@@ -515,42 +661,22 @@ class DownloadService : Service() {
             ?: error("Output file not found after download")
     }
 
-    /**
-     * Full-bandwidth resumable work-stealing HTTP range downloader (16-32 parallel workers).
-     * Persists completed chunk indices in done_chunks.txt so Pause -> Resume continues
-     * immediately without re-downloading finished chunks.
-     */
-    private suspend fun downloadDirectResumable(task: DownloadTask, workDir: File): File {
-        val fileName = task.directFileName?.takeIf { it.isNotBlank() } ?: task.title
-        val outFile = File(workDir, fileName)
-        val chunkLog = File(workDir, "done_chunks.txt")
-        val workers = StoragePreferences.connections.value.coerceIn(4, 32)
+    private inner class ProgressTracker(
+        private val taskId: String,
+        private val fallbackTitle: String,
+        private val downloaded: AtomicLong,
+        private val totalBytes: AtomicLong
+    ) {
+        private val lastReportMs = AtomicLong(System.currentTimeMillis())
+        private val lastReportBytes = AtomicLong(0L)
+        @Volatile
+        private var smoothedBps = 0.0
 
-        val webCookie = runCatching { CookieManager.getInstance().getCookie(task.url) }.getOrNull()
-        val probe = (URL(task.url).openConnection() as HttpURLConnection).apply {
-            requestMethod = "HEAD"
-            instanceFollowRedirects = true
-            connectTimeout = 10_000
-            readTimeout = 10_000
-            setRequestProperty("User-Agent", BROWSER_USER_AGENT)
-            if (!task.refererUrl.isNullOrBlank()) setRequestProperty("Referer", task.refererUrl)
-            if (!webCookie.isNullOrBlank()) setRequestProperty("Cookie", webCookie)
-        }
-        val totalBytes = probe.contentLengthLong
-        val acceptRanges = probe.getHeaderField("Accept-Ranges")?.contains("bytes", ignoreCase = true) == true
-        val finalUrl = probe.url?.toString() ?: task.url
-        probe.disconnect()
-
-        val downloaded = AtomicLong(0L)
-        val lastReportMs = AtomicLong(System.currentTimeMillis())
-        val lastReportBytes = AtomicLong(0L)
-        var smoothedBps = 0.0
-
-        fun reportProgress() {
+        fun report() {
             val now = System.currentTimeMillis()
             val prevMs = lastReportMs.get()
             val dtMs = now - prevMs
-            if (dtMs < 250) return
+            if (dtMs < 250L) return
             if (!lastReportMs.compareAndSet(prevMs, now)) return
 
             val done = downloaded.get()
@@ -560,9 +686,10 @@ class DownloadService : Service() {
 
             val bps = smoothedBps.toLong()
             val speed = if (bps > 0) "${formatBytes(bps)}/s" else ""
-            val progress = if (totalBytes > 0) (done.toFloat() / totalBytes).coerceIn(0f, 1f) else 0f
-            val eta = if (totalBytes > 0 && bps > 0) "${((totalBytes - done) / bps).coerceAtLeast(0)}s" else ""
-            DownloadRepository.update(task.id) {
+            val total = totalBytes.get()
+            val progress = if (total > 0L) (done.toFloat() / total.toFloat()).coerceIn(0f, 1f) else 0f
+            val eta = if (total > 0L && bps > 0L) "${((total - done) / bps).coerceAtLeast(0L)}s" else ""
+            DownloadRepository.update(taskId) {
                 it.copy(
                     status = DownloadStatus.DOWNLOADING,
                     progress = progress,
@@ -571,9 +698,9 @@ class DownloadService : Service() {
                     etaText = eta
                 )
             }
-            val liveTitle = DownloadRepository.get(task.id)?.title ?: task.title
+            val liveTitle = DownloadRepository.get(taskId)?.title ?: fallbackTitle
             updateNotificationThrottled(
-                taskId = task.id,
+                taskId = taskId,
                 title = liveTitle,
                 percent = (progress * 100).toInt(),
                 speed = speed,
@@ -581,14 +708,86 @@ class DownloadService : Service() {
                 isMerging = false
             )
         }
+    }
+
+    private data class HttpProbeResult(
+        val finalUrl: String,
+        val totalBytes: Long,
+        val acceptRanges: Boolean
+    )
+
+    private fun probeHttpResource(url: String, refererUrl: String?, webCookie: String?): HttpProbeResult {
+        var finalUrl = url
+        var totalBytes = -1L
+        var acceptRanges = false
+
+        // Single-RTT GET Range: bytes=0-0 simultaneously probes exact total length, Range support,
+        // final redirect URL, AND warms the persistent Keep-Alive TLS socket for worker #1.
+        runCatching {
+            val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                instanceFollowRedirects = true
+                connectTimeout = 6_000
+                readTimeout = 6_000
+                setRequestProperty("User-Agent", BROWSER_USER_AGENT)
+                setRequestProperty("Accept-Encoding", "identity")
+                setRequestProperty("Connection", "keep-alive")
+                setRequestProperty("Range", "bytes=0-0")
+                if (!refererUrl.isNullOrBlank()) setRequestProperty("Referer", refererUrl)
+                if (!webCookie.isNullOrBlank()) setRequestProperty("Cookie", webCookie)
+            }
+            val code = conn.responseCode
+            finalUrl = conn.url?.toString() ?: url
+            if (code == HttpURLConnection.HTTP_PARTIAL) {
+                acceptRanges = true
+                val cr = conn.getHeaderField("Content-Range")
+                if (!cr.isNullOrBlank() && cr.contains('/')) {
+                    cr.substringAfter('/').trim().toLongOrNull()?.takeIf { it > 0L }?.let { totalBytes = it }
+                }
+            } else if (code in 200..299) {
+                totalBytes = conn.contentLengthLong
+                acceptRanges = conn.getHeaderField("Accept-Ranges")?.contains("bytes", ignoreCase = true) == true
+            }
+            // Drain the 1 byte and close cleanly to return the warm TLS socket to Keep-Alive pool
+            runCatching {
+                conn.inputStream?.use { it.read() }
+            }
+        }
+
+        return HttpProbeResult(finalUrl, totalBytes, acceptRanges)
+    }
+
+    /**
+     * Full-bandwidth resumable work-stealing HTTP range downloader (4-32 parallel workers).
+     * - Reuses persistent HTTP/TLS Keep-Alive sockets (never disconnects healthy sockets).
+     * - Uses lock-free positional FileChannel.write() to avoid per-chunk open/close overhead.
+     * - Persists completed chunk indices in chunkLog so Pause -> Resume is instant.
+     */
+    private suspend fun downloadHttpFileResumable(
+        url: String,
+        outFile: File,
+        chunkLog: File,
+        workers: Int,
+        refererUrl: String?,
+        downloadedCounter: AtomicLong,
+        totalCounter: AtomicLong,
+        onProgress: () -> Unit
+    ): File {
+        val webCookie = runCatching { CookieManager.getInstance().getCookie(url) }.getOrNull()
+        val probe = probeHttpResource(url, refererUrl, webCookie)
+        val totalBytes = probe.totalBytes
+        val acceptRanges = probe.acceptRanges
+        val finalUrl = probe.finalUrl
+
+        if (totalBytes > 0L) {
+            totalCounter.addAndGet(totalBytes)
+        }
 
         if (acceptRanges && totalBytes >= 512L * 1024L) {
-            // Larger chunks (2 MB / 4 MB) reduce per-chunk HTTP overhead on fast Wi-Fi/5G while staying resumable
-            val chunkSize = when {
-                totalBytes >= 100L * 1024L * 1024L -> 4L * 1024L * 1024L
-                totalBytes >= 16L * 1024L * 1024L -> 2L * 1024L * 1024L
-                else -> 1024L * 1024L
-            }
+            // Dynamic work-stealing chunk sizing: creates ~2 chunks per worker so ALL 32 workers
+            // saturate the link immediately and fast workers steal tail chunks from slower sockets.
+            val chunkSize = (totalBytes / (workers.toLong() * 2L))
+                .coerceIn(512L * 1024L, 4L * 1024L * 1024L)
             val alreadyDone = if (outFile.exists() && outFile.length() == totalBytes && chunkLog.exists()) {
                 chunkLog.readLines().mapNotNull { it.toIntOrNull() }.toMutableSet()
             } else {
@@ -611,61 +810,84 @@ class DownloadService : Service() {
                 pos = end + 1
                 idx++
             }
-            downloaded.set(restoredBytes)
-            lastReportBytes.set(restoredBytes)
+            if (restoredBytes > 0L) {
+                downloadedCounter.addAndGet(restoredBytes)
+                onProgress()
+            }
+
+            if (queue.isEmpty()) return outFile
 
             val actualWorkers = workers.coerceAtMost(queue.size.coerceAtLeast(1))
             val logLock = Any()
-            coroutineScope {
-                (0 until actualWorkers).map {
-                    async(Dispatchers.IO) {
-                        val buf = ByteArray(512 * 1024)
-                        while (isActive) {
-                            val (chunkIdx, start, end) = queue.poll() ?: break
-                            var attempt = 0
-                            var offset = start
-                            while (offset <= end && isActive) {
-                                val conn = (URL(finalUrl).openConnection() as HttpURLConnection).apply {
-                                    instanceFollowRedirects = true
-                                    connectTimeout = 15_000
-                                    readTimeout = 30_000
-                                    setRequestProperty("User-Agent", BROWSER_USER_AGENT)
-                                    setRequestProperty("Connection", "keep-alive")
-                                    setRequestProperty("Range", "bytes=$offset-$end")
-                                    if (!task.refererUrl.isNullOrBlank()) setRequestProperty("Referer", task.refererUrl)
-                                    if (!webCookie.isNullOrBlank()) setRequestProperty("Cookie", webCookie)
-                                }
-                                try {
-                                    conn.inputStream.use { input ->
-                                        RandomAccessFile(outFile, "rw").use { raf ->
-                                            raf.seek(offset)
+            RandomAccessFile(outFile, "rw").use { sharedRaf ->
+                val channel = sharedRaf.channel
+                coroutineScope {
+                    (0 until actualWorkers).map {
+                        async(Dispatchers.IO) {
+                            val buf = ByteArray(256 * 1024)
+                            while (isActive) {
+                                val (chunkIdx, start, end) = queue.poll() ?: break
+                                var attempt = 0
+                                var offset = start
+                                while (offset <= end && isActive) {
+                                    val conn = (URL(finalUrl).openConnection() as HttpURLConnection).apply {
+                                        instanceFollowRedirects = true
+                                        connectTimeout = 12_000
+                                        readTimeout = 25_000
+                                        setRequestProperty("User-Agent", BROWSER_USER_AGENT)
+                                        setRequestProperty("Accept-Encoding", "identity")
+                                        setRequestProperty("Connection", "keep-alive")
+                                        setRequestProperty("Range", "bytes=$offset-$end")
+                                        if (!refererUrl.isNullOrBlank()) setRequestProperty("Referer", refererUrl)
+                                        if (!webCookie.isNullOrBlank()) setRequestProperty("Cookie", webCookie)
+                                    }
+                                    var cleanClose = false
+                                    try {
+                                        val code = conn.responseCode
+                                        if (code != HttpURLConnection.HTTP_PARTIAL && code != HttpURLConnection.HTTP_OK) {
+                                            error("HTTP $code for range $offset-$end")
+                                        }
+                                        conn.inputStream.use { input ->
                                             while (offset <= end && isActive) {
-                                                val read = input.read(buf)
+                                                val maxRead = minOf(buf.size.toLong(), end - offset + 1).toInt()
+                                                val read = input.read(buf, 0, maxRead)
                                                 if (read == -1) break
-                                                raf.write(buf, 0, read)
+                                                val bb = ByteBuffer.wrap(buf, 0, read)
+                                                var writePos = offset
+                                                while (bb.hasRemaining()) {
+                                                    writePos += channel.write(bb, writePos)
+                                                }
                                                 offset += read
-                                                downloaded.addAndGet(read.toLong())
-                                                reportProgress()
+                                                downloadedCounter.addAndGet(read.toLong())
+                                                onProgress()
                                             }
+                                            cleanClose = offset > end
+                                        }
+                                    } catch (e: CancellationException) {
+                                        conn.disconnect()
+                                        throw e
+                                    } catch (e: Exception) {
+                                        conn.disconnect()
+                                        attempt++
+                                        if (attempt >= 4) throw e
+                                        kotlinx.coroutines.delay(250L * attempt)
+                                    } finally {
+                                        // Only disconnect on incomplete/error; closing inputStream cleanly
+                                        // returns the warm TCP/TLS socket to Android's Keep-Alive pool.
+                                        if (!cleanClose) {
+                                            runCatching { conn.disconnect() }
                                         }
                                     }
-                                } catch (e: CancellationException) {
-                                    throw e
-                                } catch (e: Exception) {
-                                    attempt++
-                                    if (attempt >= 4) throw e
-                                } finally {
-                                    conn.disconnect()
                                 }
-                            }
-                            if (offset > end) {
-                                synchronized(logLock) {
-                                    chunkLog.appendText("$chunkIdx\n")
+                                if (offset > end) {
+                                    synchronized(logLock) {
+                                        chunkLog.appendText("$chunkIdx\n")
+                                    }
                                 }
                             }
                         }
-                    }
-                }.awaitAll()
+                    }.awaitAll()
+                }
             }
         } else {
             val existingLen = if (acceptRanges && outFile.exists()) outFile.length() else 0L
@@ -674,25 +896,28 @@ class DownloadService : Service() {
                 connectTimeout = 15_000
                 readTimeout = 30_000
                 setRequestProperty("User-Agent", BROWSER_USER_AGENT)
-                if (!task.refererUrl.isNullOrBlank()) setRequestProperty("Referer", task.refererUrl)
+                setRequestProperty("Accept-Encoding", "identity")
+                if (!refererUrl.isNullOrBlank()) setRequestProperty("Referer", refererUrl)
                 if (!webCookie.isNullOrBlank()) setRequestProperty("Cookie", webCookie)
                 if (existingLen > 0L) setRequestProperty("Range", "bytes=$existingLen-")
             }
             try {
-                val append = existingLen > 0L && conn.responseCode == HttpURLConnection.HTTP_PARTIAL
+                val code = conn.responseCode
+                if (code !in 200..299) error("HTTP $code")
+                val append = existingLen > 0L && code == HttpURLConnection.HTTP_PARTIAL
                 if (append) {
-                    downloaded.set(existingLen)
-                    lastReportBytes.set(existingLen)
+                    downloadedCounter.addAndGet(existingLen)
+                    onProgress()
                 }
                 conn.inputStream.use { input ->
-                    java.io.FileOutputStream(outFile, append).use { output ->
+                    FileOutputStream(outFile, append).use { output ->
                         val buf = ByteArray(256 * 1024)
                         while (true) {
                             val read = input.read(buf)
                             if (read == -1) break
                             output.write(buf, 0, read)
-                            downloaded.addAndGet(read.toLong())
-                            reportProgress()
+                            downloadedCounter.addAndGet(read.toLong())
+                            onProgress()
                         }
                     }
                 }
@@ -701,6 +926,26 @@ class DownloadService : Service() {
             }
         }
         return outFile
+    }
+
+    private suspend fun downloadDirectResumable(task: DownloadTask, workDir: File): File {
+        val fileName = task.directFileName?.takeIf { it.isNotBlank() } ?: task.title
+        val outFile = File(workDir, fileName)
+        val chunkLog = File(workDir, "done_chunks.txt")
+        val workers = StoragePreferences.connections.value.coerceIn(4, 32)
+        val downloaded = AtomicLong(0L)
+        val totalKnown = AtomicLong(0L)
+        val tracker = ProgressTracker(task.id, task.title, downloaded, totalKnown)
+        return downloadHttpFileResumable(
+            url = task.url,
+            outFile = outFile,
+            chunkLog = chunkLog,
+            workers = workers,
+            refererUrl = task.refererUrl,
+            downloadedCounter = downloaded,
+            totalCounter = totalKnown,
+            onProgress = { tracker.report() }
+        )
     }
 
     private fun cleanErrorMessage(raw: String?): String {

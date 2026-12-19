@@ -4,20 +4,24 @@ import android.annotation.SuppressLint
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
+import android.os.Message
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.webkit.WebViewDatabase
 import android.widget.FrameLayout
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
@@ -109,6 +113,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.SolidColor
@@ -125,6 +130,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.sdm.mobile.download.DownloadService
 import com.sdm.mobile.extract.AdBlocker
 import com.sdm.mobile.extract.VideoExtractor
@@ -145,6 +153,7 @@ import com.sdm.mobile.ui.theme.SdmText
 import com.sdm.mobile.ui.theme.SdmWindow
 import java.util.UUID
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlin.math.roundToLong
 
@@ -166,6 +175,8 @@ private class BrowserTabState(
     var title by mutableStateOf(if (isIncognito) "New Incognito tab" else "New tab")
     var progress by mutableIntStateOf(0)
     var hasFirstPaint by mutableStateOf(false)
+    var loadError by mutableStateOf<String?>(null)
+    var downloadBarDismissedForUrl by mutableStateOf("")
     var canGoBack by mutableStateOf(false)
     var canGoForward by mutableStateOf(false)
     var desktopMode by mutableStateOf(false)
@@ -208,13 +219,18 @@ fun SdmBrowserPane(
 ) {
     val context = LocalContext.current
     val focusManager = LocalFocusManager.current
+    val lifecycleOwner = LocalLifecycleOwner.current
 
     val tabs = remember { mutableStateListOf(BrowserTabState(isIncognito = incognito)) }
     var activeTabId by remember { mutableStateOf(tabs.first().id) }
     val activeTab = tabs.firstOrNull { it.id == activeTabId } ?: tabs.first()
 
-    var addressInput by remember(activeTab.id, activeTab.currentUrl) {
-        mutableStateOf(activeTab.currentUrl)
+    var addressInput by remember(activeTab.id) { mutableStateOf(activeTab.currentUrl) }
+    var isAddressFocused by remember { mutableStateOf(false) }
+    LaunchedEffect(activeTab.id, activeTab.currentUrl, isAddressFocused) {
+        if (!isAddressFocused) {
+            addressInput = activeTab.currentUrl
+        }
     }
     var showBrowserMenu by remember { mutableStateOf(false) }
     var showShieldsMenu by remember { mutableStateOf(false) }
@@ -246,10 +262,48 @@ fun SdmBrowserPane(
         wv.settings.apply {
             cacheMode = if (isIncog) WebSettings.LOAD_NO_CACHE else WebSettings.LOAD_DEFAULT
             @Suppress("DEPRECATION")
-            saveFormData = !isIncog
+            saveFormData = false
             userAgentString = if (desktop) BROWSER_DESKTOP_UA else BROWSER_MOBILE_UA
             useWideViewPort = true
             loadWithOverviewMode = desktop
+        }
+        wv.clearFormData()
+    }
+
+    fun destroyTabWebView(tab: BrowserTabState) {
+        val wv = tab.webView ?: return
+        tab.webView = null
+        runCatching {
+            wv.stopLoading()
+            wv.onPause()
+            wv.clearHistory()
+            wv.clearFormData()
+            wv.loadUrl("about:blank")
+            (wv.parent as? ViewGroup)?.removeView(wv)
+            wv.destroy()
+        }
+    }
+
+    fun resetTabToHome(tab: BrowserTabState) {
+        if (fullscreenView != null) {
+            fullscreenCallback?.onCustomViewHidden()
+            fullscreenView = null
+            fullscreenCallback = null
+        }
+        destroyTabWebView(tab)
+        tab.currentUrl = ""
+        tab.hasFirstPaint = false
+        tab.loadError = null
+        tab.progress = 0
+        tab.canGoBack = false
+        tab.canGoForward = false
+        tab.playingDurationSec = 0L
+        tab.blockedAdsCount = 0
+        tab.previewBitmap = null
+        tab.title = if (tab.isIncognito) "New Incognito tab" else "New tab"
+        tab.detected.clear()
+        if (tab.id == activeTab.id) {
+            addressInput = ""
         }
     }
 
@@ -258,7 +312,10 @@ fun SdmBrowserPane(
             tab.webView?.clearCache(true)
             tab.webView?.clearHistory()
             tab.webView?.clearFormData()
-            WebStorage.getInstance().deleteAllData()
+            // Only wipe global WebStorage if no normal tabs are open (otherwise normal tabs lose localStorage)
+            if (tabs.none { !it.isIncognito && it.id != tab.id }) {
+                WebStorage.getInstance().deleteAllData()
+            }
             val cm = CookieManager.getInstance()
             cm.removeSessionCookies(null)
             cm.flush()
@@ -293,9 +350,13 @@ fun SdmBrowserPane(
     }
 
     fun closeTab(tab: BrowserTabState) {
+        if (fullscreenView != null && tab.id == activeTabId) {
+            fullscreenCallback?.onCustomViewHidden()
+            fullscreenView = null
+            fullscreenCallback = null
+        }
         if (tab.isIncognito) wipeTabIncognitoData(tab)
-        tab.webView?.destroy()
-        tab.webView = null
+        destroyTabWebView(tab)
         val idx = tabs.indexOfFirst { it.id == tab.id }
         if (idx >= 0) tabs.removeAt(idx)
         if (tabs.isEmpty()) {
@@ -313,17 +374,25 @@ fun SdmBrowserPane(
     fun navigateTab(tab: BrowserTabState, raw: String) {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) return
-        val url = normalizeBrowserInput(trimmed)
+        val normalized = normalizeBrowserInput(trimmed)
+        val url = if (AdBlocker.enabled.value) AdBlocker.stripTrackingParams(normalized) else normalized
         focusManager.clearFocus()
+        tab.loadError = null
+        tab.downloadBarDismissedForUrl = ""
+        val hadPage = tab.hasPage
         tab.currentUrl = url
         tab.progress = 15
         tab.detected.clear()
+        tab.playingDurationSec = 0L
         if (tab.id == activeTab.id) {
             addressInput = url
         }
-        tab.webView?.let { wv ->
-            applyPrivacyAndUa(wv, tab.isIncognito, tab.desktopMode)
-            wv.loadUrl(url)
+        // Only call loadUrl directly if the WebView is already mounted; otherwise AndroidView factory loads it once.
+        if (hadPage) {
+            tab.webView?.let { wv ->
+                applyPrivacyAndUa(wv, tab.isIncognito, tab.desktopMode)
+                wv.loadUrl(url)
+            }
         }
     }
 
@@ -363,9 +432,12 @@ fun SdmBrowserPane(
         )
         tab.webView?.post {
             if (durationSec > 0L) tab.playingDurationSec = durationSec
-            // Keep only the currently playing video (avoid accumulating unrelated files)
-            tab.detected.clear()
-            tab.detected.add(item)
+            // Prepend actively playing video without wiping previously captured HLS/DASH master streams
+            tab.detected.removeAll { it.url == videoUrl }
+            tab.detected.add(0, item)
+            if (tab.detected.size > 4) {
+                tab.detected.removeAt(tab.detected.lastIndex)
+            }
         }
     }
 
@@ -400,23 +472,30 @@ fun SdmBrowserPane(
                 acceptHeader?.contains("mpegurl") == true -> "m3u8"
             pathOnly.endsWith(".mpd") || lower.contains(".mpd?") ||
                 acceptHeader?.contains("dash+xml") == true -> "mpd"
-            secFetchDest == "video" -> when {
-                pathOnly.endsWith(".webm") -> "webm"
-                pathOnly.endsWith(".mkv") -> "mkv"
-                pathOnly.endsWith(".mov") -> "mov"
-                else -> "mp4"
-            }
+            pathOnly.endsWith(".mp4") -> "mp4"
+            pathOnly.endsWith(".webm") -> "webm"
+            pathOnly.endsWith(".mkv") -> "mkv"
+            pathOnly.endsWith(".mov") -> "mov"
+            pathOnly.endsWith(".m4v") -> "m4v"
+            pathOnly.endsWith(".mp3") -> "mp3"
+            pathOnly.endsWith(".m4a") -> "m4a"
+            secFetchDest == "video" -> "mp4"
             acceptHeader?.contains("video/") == true -> "mp4"
             else -> return
         }
 
         val isStream = ext == "m3u8" || ext == "mpd"
+        val isAudio = ext == "mp3" || ext == "m4a"
         val item = BrowserSniffedMedia(
             url = reqUrl,
-            label = if (isStream) "HLS / DASH Video Stream (${ext.uppercase()})" else "Playing Video (${ext.uppercase()})",
+            label = when {
+                isStream -> "Video (${ext.uppercase()})"
+                isAudio -> "Audio (${ext.uppercase()})"
+                else -> "Video (${ext.uppercase()})"
+            },
             ext = ext,
             isStream = isStream,
-            isAudio = false,
+            isAudio = isAudio,
             pageUrl = tab.currentUrl,
             pageTitle = tab.title
         )
@@ -476,14 +555,64 @@ fun SdmBrowserPane(
         onPendingUrlConsumed()
     }
 
+    // Never persist browsing history; auto-close and wipe all Incognito tabs whenever exiting/backgrounding the app
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) {
+                val incogTabs = tabs.filter { it.isIncognito }
+                if (incogTabs.isNotEmpty()) {
+                    if (fullscreenView != null && tabs.firstOrNull { it.id == activeTabId }?.isIncognito == true) {
+                        fullscreenCallback?.onCustomViewHidden()
+                        fullscreenView = null
+                        fullscreenCallback = null
+                    }
+                    incogTabs.forEach { tab ->
+                        wipeTabIncognitoData(tab)
+                        destroyTabWebView(tab)
+                        tabs.remove(tab)
+                    }
+                    if (tabs.isEmpty()) {
+                        val fresh = BrowserTabState(isIncognito = false)
+                        tabs.add(fresh)
+                        activeTabId = fresh.id
+                        addressInput = ""
+                    } else if (tabs.none { it.id == activeTabId }) {
+                        val fallback = tabs.last()
+                        activeTabId = fallback.id
+                        addressInput = fallback.currentUrl
+                    }
+                    onIncognitoChange(false)
+                    showTabSwitcher = false
+                    showDetectedSheet = false
+                    showBrowserMenu = false
+                    showShieldsMenu = false
+                }
+                // Clear all browser history & form data across remaining tabs so zero history is saved
+                tabs.forEach { tab ->
+                    tab.webView?.clearHistory()
+                    tab.webView?.clearFormData()
+                    tab.canGoBack = false
+                    tab.canGoForward = false
+                }
+                runCatching {
+                    WebViewDatabase.getInstance(context).clearFormData()
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
     DisposableEffect(Unit) {
         onDispose {
             tabs.forEach { tab ->
                 if (tab.isIncognito) wipeTabIncognitoData(tab)
-                tab.webView?.destroy()
-                tab.webView = null
+                destroyTabWebView(tab)
             }
             runCatching {
+                WebViewDatabase.getInstance(context).clearFormData()
                 CookieManager.getInstance().setAcceptCookie(true)
                 CookieManager.getInstance().flush()
             }
@@ -497,15 +626,11 @@ fun SdmBrowserPane(
                 fullscreenView = null
                 fullscreenCallback = null
             }
-            activeTab.webView?.canGoBack() == true -> activeTab.webView?.goBack()
-            activeTab.hasPage -> {
-                activeTab.currentUrl = ""
-                activeTab.hasFirstPaint = false
-                activeTab.progress = 0
-                activeTab.title = if (activeTab.isIncognito) "New Incognito tab" else "New tab"
-                activeTab.detected.clear()
-                addressInput = ""
+            activeTab.webView?.canGoBack() == true -> {
+                activeTab.loadError = null
+                activeTab.webView?.goBack()
             }
+            activeTab.hasPage -> resetTabToHome(activeTab)
             else -> onSwitchToDownloads()
         }
     }
@@ -514,6 +639,16 @@ fun SdmBrowserPane(
     val barBg = if (isIncog) BrowserIncognitoBarBg else SdmSurface
     val activeAccent = if (isIncog) BrowserIncognitoAccent else SdmAccent
     val isVideoPage = remember(activeTab.currentUrl) { isKnownVideoPage(activeTab.currentUrl) }
+
+    // Background-warm VideoExtractor cache on known video pages so tapping Download opens qualities instantly
+    LaunchedEffect(activeTab.currentUrl, isVideoPage, activeTab.isIncognito) {
+        val url = activeTab.currentUrl
+        if (visible && isVideoPage && url.startsWith("http")) {
+            delay(450L)
+            val cookies = if (activeTab.isIncognito) null else CookieStore.cookiesPathForUrl(url)
+            VideoExtractor.prefetch(url, cookiesPath = cookies)
+        }
+    }
 
     Box(
         modifier = modifier
@@ -539,12 +674,7 @@ fun SdmBrowserPane(
                             IconButton(
                                 onClick = {
                                     focusManager.clearFocus()
-                                    activeTab.currentUrl = ""
-                                    activeTab.hasFirstPaint = false
-                                    activeTab.progress = 0
-                                    activeTab.title = if (isIncog) "New Incognito tab" else "New tab"
-                                    activeTab.detected.clear()
-                                    addressInput = ""
+                                    resetTabToHome(activeTab)
                                 },
                                 modifier = Modifier.size(38.dp)
                             ) {
@@ -603,17 +733,37 @@ fun SdmBrowserPane(
                                     keyboardActions = KeyboardActions(
                                         onGo = { navigateTab(activeTab, addressInput) }
                                     ),
-                                    modifier = Modifier.fillMaxWidth()
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .onFocusChanged { isAddressFocused = it.isFocused }
                                 )
                             }
-                            if (addressInput.isNotEmpty()) {
+                            if (isAddressFocused && addressInput.isNotEmpty()) {
                                 Icon(
                                     imageVector = Icons.Rounded.Close,
                                     contentDescription = "Clear",
                                     tint = SdmDim,
                                     modifier = Modifier
-                                        .size(16.dp)
+                                        .size(18.dp)
                                         .clickable { addressInput = "" }
+                                )
+                            } else if (activeTab.hasPage) {
+                                val isLoadingPage = activeTab.progress in 1..99
+                                Icon(
+                                    imageVector = if (isLoadingPage) Icons.Rounded.Close else Icons.Rounded.Refresh,
+                                    contentDescription = if (isLoadingPage) "Stop loading" else "Reload",
+                                    tint = SdmDim,
+                                    modifier = Modifier
+                                        .size(18.dp)
+                                        .clickable {
+                                            if (isLoadingPage) {
+                                                activeTab.webView?.stopLoading()
+                                                activeTab.progress = 0
+                                            } else {
+                                                activeTab.loadError = null
+                                                activeTab.webView?.reload()
+                                            }
+                                        }
                                 )
                             }
                         }
@@ -940,7 +1090,8 @@ fun SdmBrowserPane(
                                         settings.javaScriptEnabled = true
                                         settings.domStorageEnabled = true
                                         settings.javaScriptCanOpenWindowsAutomatically = false
-                                        settings.setSupportMultipleWindows(false)
+                                        settings.setSupportMultipleWindows(true)
+                                        settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
                                         settings.allowFileAccess = false
                                         settings.allowContentAccess = false
                                         settings.mediaPlaybackRequiresUserGesture = false
@@ -975,6 +1126,40 @@ fun SdmBrowserPane(
                                                 tab.progress = newProgress
                                             }
 
+                                            override fun onCreateWindow(
+                                                view: WebView?,
+                                                isDialog: Boolean,
+                                                isUserGesture: Boolean,
+                                                resultMsg: Message?
+                                            ): Boolean {
+                                                // Block all non-user-initiated JS popups/popunders
+                                                if (!isUserGesture || resultMsg == null) return false
+                                                val transport = resultMsg.obj as? WebView.WebViewTransport ?: return false
+                                                val tempWv = WebView(ctx).apply {
+                                                    webViewClient = object : WebViewClient() {
+                                                        override fun shouldOverrideUrlLoading(
+                                                            v: WebView?,
+                                                            req: WebResourceRequest?
+                                                        ): Boolean {
+                                                            val targetUrl = req?.url?.toString().orEmpty()
+                                                            if (targetUrl.startsWith("http://") || targetUrl.startsWith("https://")) {
+                                                                if (AdBlocker.shouldBlock(targetUrl, pageUrl = tab.currentUrl, isMainFrame = true)) {
+                                                                    AdBlocker.recordBlocked()
+                                                                    tab.blockedAdsCount += 1
+                                                                } else {
+                                                                    openNewTab(isIncog = tab.isIncognito, initialUrl = targetUrl)
+                                                                }
+                                                            }
+                                                            v?.destroy()
+                                                            return true
+                                                        }
+                                                    }
+                                                }
+                                                transport.webView = tempWv
+                                                resultMsg.sendToTarget()
+                                                return true
+                                            }
+
                                             override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
                                                 fullscreenView = view
                                                 fullscreenCallback = callback
@@ -991,27 +1176,79 @@ fun SdmBrowserPane(
                                                 view: WebView?,
                                                 request: WebResourceRequest?
                                             ): Boolean {
-                                                val reqUrl = request?.url?.toString()
-                                                if (!reqUrl.isNullOrBlank() &&
-                                                    AdBlocker.shouldBlock(reqUrl, pageUrl = tab.currentUrl, isMainFrame = true)
-                                                ) {
-                                                    AdBlocker.recordBlocked()
-                                                    view?.post { tab.blockedAdsCount += 1 }
+                                                val uri = request?.url ?: return false
+                                                val reqUrl = uri.toString()
+                                                val scheme = uri.scheme?.lowercase().orEmpty()
+
+                                                if (scheme == "http" || scheme == "https") {
+                                                    if (AdBlocker.shouldBlock(reqUrl, pageUrl = tab.currentUrl, isMainFrame = true)) {
+                                                        AdBlocker.recordBlocked()
+                                                        view?.post { tab.blockedAdsCount += 1 }
+                                                        return true
+                                                    }
+                                                    return false
+                                                }
+
+                                                // Handle intent:// links (extract browser_fallback_url if available, otherwise block native-app hijack)
+                                                if (scheme == "intent") {
+                                                    runCatching {
+                                                        val parsed = Intent.parseUri(reqUrl, Intent.URI_INTENT_SCHEME)
+                                                        val fallback = parsed.getStringExtra("browser_fallback_url")
+                                                        if (!fallback.isNullOrBlank() &&
+                                                            (fallback.startsWith("http://") || fallback.startsWith("https://"))
+                                                        ) {
+                                                            view?.loadUrl(fallback)
+                                                        }
+                                                    }
                                                     return true
                                                 }
-                                                return super.shouldOverrideUrlLoading(view, request)
+
+                                                // Allow mailto: and tel: to open external dialer/email app cleanly
+                                                if (scheme == "mailto" || scheme == "tel") {
+                                                    runCatching {
+                                                        context.startActivity(
+                                                            Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                                        )
+                                                    }
+                                                    return true
+                                                }
+
+                                                // Silently block unknown custom schemes (vnd.youtube://, fb://, snssdk://, market://)
+                                                // so WebView never crashes into ERR_UNKNOWN_URL_SCHEME.
+                                                return true
+                                            }
+
+                                            override fun onReceivedError(
+                                                view: WebView?,
+                                                request: WebResourceRequest?,
+                                                error: WebResourceError?
+                                            ) {
+                                                super.onReceivedError(view, request, error)
+                                                if (request?.isForMainFrame == true) {
+                                                    val desc = error?.description?.toString()?.takeIf { it.isNotBlank() }
+                                                        ?: "Could not load this page"
+                                                    view?.post {
+                                                        tab.loadError = desc
+                                                        tab.hasFirstPaint = true
+                                                        tab.progress = 0
+                                                    }
+                                                }
                                             }
 
                                             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                                                tab.loadError = null
                                                 if (!url.isNullOrBlank() && url != tab.currentUrl) {
                                                     tab.currentUrl = url
                                                     tab.detected.clear()
                                                     tab.playingDurationSec = 0L
                                                     tab.blockedAdsCount = 0
-                                                    if (tab.id == activeTabId) addressInput = url
+                                                    if (tab.id == activeTabId && !isAddressFocused) addressInput = url
                                                 }
                                                 tab.canGoBack = view?.canGoBack() == true
                                                 tab.canGoForward = view?.canGoForward() == true
+                                                if (AdBlocker.enabled.value) {
+                                                    view?.evaluateJavascript(AdBlocker.COSMETIC_JS, null)
+                                                }
                                             }
 
                                             override fun doUpdateVisitedHistory(
@@ -1026,7 +1263,7 @@ fun SdmBrowserPane(
                                                         tab.detected.clear()
                                                         tab.blockedAdsCount = 0
                                                     }
-                                                    if (tab.id == activeTabId) addressInput = url
+                                                    if (tab.id == activeTabId && !isAddressFocused) addressInput = url
                                                 }
                                                 tab.canGoBack = view?.canGoBack() == true
                                                 tab.canGoForward = view?.canGoForward() == true
@@ -1041,13 +1278,14 @@ fun SdmBrowserPane(
                                                 if (AdBlocker.enabled.value) {
                                                     view?.evaluateJavascript(AdBlocker.COSMETIC_JS, null)
                                                 }
+                                                view?.evaluateJavascript(VIDEO_DETECT_JS, null)
                                             }
 
                                             override fun onPageFinished(view: WebView?, url: String?) {
                                                 tab.hasFirstPaint = true
                                                 if (!url.isNullOrBlank()) {
                                                     tab.currentUrl = url
-                                                    if (tab.id == activeTabId) addressInput = url
+                                                    if (tab.id == activeTabId && !isAddressFocused) addressInput = url
                                                 }
                                                 tab.canGoBack = view?.canGoBack() == true
                                                 tab.canGoForward = view?.canGoForward() == true
@@ -1055,26 +1293,7 @@ fun SdmBrowserPane(
                                                     view?.evaluateJavascript(AdBlocker.COSMETIC_JS, null)
                                                 }
                                                 view?.postDelayed({ captureTabPreview(tab) }, 250L)
-                                                // Only detect the video that is actually being played (not unplayed files on the page)
-                                                view?.evaluateJavascript(
-                                                    """
-                                                    (function(){
-                                                        if (window.__sdmPlayHooked) return;
-                                                        window.__sdmPlayHooked = true;
-                                                        var report = function(v) {
-                                                            try {
-                                                                if (!v || v.tagName !== 'VIDEO') return;
-                                                                var src = v.currentSrc || v.src || '';
-                                                                var dur = isFinite(v.duration) ? v.duration : 0;
-                                                                if (window.SdmMediaBridge) window.SdmMediaBridge.onVideoPlaying(src, dur);
-                                                            } catch (e) {}
-                                                        };
-                                                        document.addEventListener('play', function(e) { report(e.target); }, true);
-                                                        document.addEventListener('playing', function(e) { report(e.target); }, true);
-                                                    })();
-                                                    """.trimIndent(),
-                                                    null
-                                                )
+                                                view?.evaluateJavascript(VIDEO_DETECT_JS, null)
                                             }
 
                                             override fun shouldInterceptRequest(
@@ -1091,7 +1310,7 @@ fun SdmBrowserPane(
                                                     ) {
                                                         AdBlocker.recordBlocked()
                                                         view?.post { tab.blockedAdsCount += 1 }
-                                                        return AdBlocker.emptyResponse()
+                                                        return AdBlocker.blockedResponseFor(reqUrl)
                                                     }
                                                     recordIfMedia(tab, reqUrl, request.requestHeaders)
                                                 }
@@ -1102,13 +1321,82 @@ fun SdmBrowserPane(
                                     }
                                 },
                                 update = { wv ->
-                                    wv.visibility = if (visible && tab.id == activeTab.id && tab.hasFirstPaint && fullscreenView == null) {
-                                        View.VISIBLE
-                                    } else {
-                                        View.GONE
+                                    val isShown = visible && tab.id == activeTab.id && tab.hasFirstPaint &&
+                                        tab.loadError == null && fullscreenView == null
+                                    wv.visibility = if (isShown) View.VISIBLE else View.GONE
+                                    if (visible && tab.id == activeTab.id) {
+                                        wv.onResume()
+                                    } else if (fullscreenView == null) {
+                                        wv.onPause()
                                     }
                                 }
                             )
+                        }
+                    }
+                }
+
+                // Clean SDM Error Page when a site fails to load (never stuck on infinite spinner)
+                val errMsg = activeTab.loadError
+                if (visible && activeTab.hasPage && errMsg != null) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(SdmWindow)
+                            .padding(horizontal = 28.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(60.dp)
+                                .clip(CircleShape)
+                                .background(SdmError.copy(alpha = 0.15f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Public,
+                                contentDescription = null,
+                                tint = SdmError,
+                                modifier = Modifier.size(30.dp)
+                            )
+                        }
+                        Spacer(Modifier.height(14.dp))
+                        Text(
+                            text = "This page couldn't be loaded",
+                            color = SdmText,
+                            fontSize = 17.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = errMsg,
+                            color = SdmDim,
+                            fontSize = 12.sp,
+                            textAlign = TextAlign.Center
+                        )
+                        Spacer(Modifier.height(18.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Button(
+                                onClick = {
+                                    activeTab.loadError = null
+                                    activeTab.hasFirstPaint = false
+                                    activeTab.progress = 15
+                                    activeTab.webView?.reload()
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = activeAccent),
+                                shape = RoundedCornerShape(10.dp)
+                            ) {
+                                Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Try Again", fontWeight = FontWeight.SemiBold)
+                            }
+                            OutlinedButton(
+                                onClick = { resetTabToHome(activeTab) },
+                                border = BorderStroke(1.dp, SdmBorder),
+                                shape = RoundedCornerShape(10.dp)
+                            ) {
+                                Text("Home", color = SdmText)
+                            }
                         }
                     }
                 }
@@ -1205,69 +1493,102 @@ fun SdmBrowserPane(
                     }
                 }
 
-                // Bottom Download Trigger (only shown when a video page or downloadable media is detected)
-                if (visible && activeTab.hasPage && fullscreenView == null) {
-                    val downloadBtnBg = if (isIncog) Color(0xFF7C3AED) else SdmAccent
-                    val downloadBtnColors = ButtonDefaults.buttonColors(
-                        containerColor = downloadBtnBg,
-                        contentColor = Color.White
-                    )
-                    val downloadBtnElevation = ButtonDefaults.buttonElevation(
-                        defaultElevation = 8.dp,
-                        pressedElevation = 10.dp
-                    )
-                    val downloadBtnBorder = BorderStroke(1.5.dp, Color.White.copy(alpha = 0.28f))
+                // Bottom Download Trigger (high-contrast against both dark & light/busy pages, dismissible)
+                if (visible && activeTab.hasPage && activeTab.loadError == null && fullscreenView == null) {
+                    val downloadAccent = if (isIncog) Color(0xFF7C3AED) else Color(0xFF2563EB)
+                    val highContrastBg = Color(0xFFF8FAFC)
+                    val highContrastText = Color(0xFF0F172A)
+                    val highContrastRim = Color(0xFF0B0F19)
+                    val hasDownloadable = isVideoPage || activeTab.detected.isNotEmpty()
+                    val isDismissed = activeTab.downloadBarDismissedForUrl == activeTab.currentUrl
 
-                    when {
-                        isVideoPage -> {
-                            Button(
-                                onClick = { openPageInspector(activeTab, activeTab.currentUrl) },
-                                colors = downloadBtnColors,
-                                elevation = downloadBtnElevation,
-                                border = downloadBtnBorder,
-                                shape = RoundedCornerShape(14.dp),
-                                modifier = Modifier
-                                    .align(Alignment.BottomCenter)
-                                    .padding(horizontal = 16.dp, vertical = 12.dp)
-                                    .fillMaxWidth()
-                                    .height(50.dp)
-                            ) {
-                                Icon(Icons.Rounded.Download, contentDescription = null, tint = Color.White)
-                                Spacer(Modifier.width(8.dp))
-                                Text("Download Video (Quality & Trim)", color = Color.White, fontWeight = FontWeight.Bold)
+                    if (hasDownloadable && isDismissed) {
+                        FloatingActionButton(
+                            onClick = { activeTab.downloadBarDismissedForUrl = "" },
+                            containerColor = highContrastBg,
+                            contentColor = downloadAccent,
+                            shape = CircleShape,
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(16.dp)
+                                .size(52.dp)
+                                .border(2.dp, highContrastRim, CircleShape)
+                        ) {
+                            Icon(Icons.Rounded.Download, contentDescription = "Show download bar")
+                        }
+                    } else if (hasDownloadable) {
+                        val onTriggerDownload = {
+                            if (isVideoPage) {
+                                openPageInspector(activeTab, activeTab.currentUrl)
+                            } else {
+                                detectedDurationSec = activeTab.playingDurationSec
+                                activeTab.webView?.evaluateJavascript(
+                                    "(function(){var d=0;document.querySelectorAll('video').forEach(function(v){if(!v.paused&&isFinite(v.duration)&&v.duration>d)d=Math.floor(v.duration);});return d;})();"
+                                ) { raw ->
+                                    val parsed = raw?.trim()?.toLongOrNull() ?: 0L
+                                    if (parsed > 0L) detectedDurationSec = parsed
+                                }
+                                showDetectedSheet = true
                             }
                         }
-
-                        activeTab.detected.isNotEmpty() -> {
-                            Button(
-                                onClick = {
-                                    detectedDurationSec = activeTab.playingDurationSec
-                                    activeTab.webView?.evaluateJavascript(
-                                        "(function(){var d=0;document.querySelectorAll('video').forEach(function(v){if(!v.paused&&isFinite(v.duration)&&v.duration>d)d=Math.floor(v.duration);});return d;})();"
-                                    ) { raw ->
-                                        val parsed = raw?.trim()?.toLongOrNull() ?: 0L
-                                        if (parsed > 0L) detectedDurationSec = parsed
-                                    }
-                                    showDetectedSheet = true
-                                },
-                                colors = downloadBtnColors,
-                                elevation = downloadBtnElevation,
-                                border = downloadBtnBorder,
-                                shape = RoundedCornerShape(14.dp),
+                        val barLabel = when {
+                            isVideoPage -> "Download Video (Quality & Trim)"
+                            activeTab.detected.size == 1 -> "1 Video Detected — Download"
+                            else -> "${activeTab.detected.size} Videos Detected — Download"
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = highContrastBg,
+                            border = BorderStroke(2.dp, highContrastRim),
+                            shadowElevation = 14.dp,
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .padding(horizontal = 14.dp, vertical = 12.dp)
+                                .fillMaxWidth()
+                                .height(52.dp)
+                        ) {
+                            Row(
                                 modifier = Modifier
-                                    .align(Alignment.BottomCenter)
-                                    .padding(horizontal = 16.dp, vertical = 12.dp)
-                                    .fillMaxWidth()
-                                    .height(50.dp)
+                                    .fillMaxSize()
+                                    .clickable(onClick = onTriggerDownload)
+                                    .padding(start = 10.dp, end = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Icon(Icons.Rounded.Download, contentDescription = null, tint = Color.White)
-                                Spacer(Modifier.width(8.dp))
+                                Box(
+                                    modifier = Modifier
+                                        .size(34.dp)
+                                        .clip(CircleShape)
+                                        .background(downloadAccent),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        Icons.Rounded.Download,
+                                        contentDescription = null,
+                                        tint = Color.White,
+                                        modifier = Modifier.size(19.dp)
+                                    )
+                                }
+                                Spacer(Modifier.width(10.dp))
                                 Text(
-                                    text = if (activeTab.detected.size == 1) "1 Video Detected — Download"
-                                    else "${activeTab.detected.size} Videos Detected — Choose & Download",
-                                    color = Color.White,
-                                    fontWeight = FontWeight.Bold
+                                    text = barLabel,
+                                    color = highContrastText,
+                                    fontSize = 13.5.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
                                 )
+                                IconButton(
+                                    onClick = { activeTab.downloadBarDismissedForUrl = activeTab.currentUrl },
+                                    modifier = Modifier.size(34.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Rounded.Close,
+                                        contentDescription = "Minimize",
+                                        tint = highContrastText.copy(alpha = 0.65f),
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
                             }
                         }
                     }
@@ -1278,23 +1599,25 @@ fun SdmBrowserPane(
         // Fullscreen video overlay (YouTube / HTML5 players)
         val fsView = fullscreenView
         if (visible && fsView != null) {
-            AndroidView(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(Color.Black),
-                factory = { ctx ->
-                    FrameLayout(ctx).apply {
-                        (fsView.parent as? ViewGroup)?.removeView(fsView)
-                        addView(
-                            fsView,
-                            FrameLayout.LayoutParams(
-                                FrameLayout.LayoutParams.MATCH_PARENT,
-                                FrameLayout.LayoutParams.MATCH_PARENT
+            key(fsView) {
+                AndroidView(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color.Black),
+                    factory = { ctx ->
+                        FrameLayout(ctx).apply {
+                            (fsView.parent as? ViewGroup)?.removeView(fsView)
+                            addView(
+                                fsView,
+                                FrameLayout.LayoutParams(
+                                    FrameLayout.LayoutParams.MATCH_PARENT,
+                                    FrameLayout.LayoutParams.MATCH_PARENT
+                                )
                             )
-                        )
+                        }
                     }
-                }
-            )
+                )
+            }
         }
     }
 
@@ -1324,8 +1647,7 @@ fun SdmBrowserPane(
                     TextButton(onClick = {
                         tabs.toList().forEach { t ->
                             if (t.isIncognito) wipeTabIncognitoData(t)
-                            t.webView?.destroy()
-                            t.webView = null
+                            destroyTabWebView(t)
                         }
                         tabs.clear()
                         val fresh = BrowserTabState(isIncognito = false)
@@ -1771,6 +2093,7 @@ fun SdmBrowserPane(
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     items(activeTab.detected) { media ->
+                        val resolvedTitle = VideoExtractor.resolveCleanTitle(activeTab.title, media.pageTitle)
                         Surface(
                             shape = RoundedCornerShape(12.dp),
                             color = SdmSurfaceAlt,
@@ -1780,7 +2103,7 @@ fun SdmBrowserPane(
                                     if (!activeTab.isIncognito) {
                                         CookieStore.saveFromWebView(context, media.pageUrl)
                                     }
-                                    val safeTitle = sanitizeFileName(media.pageTitle).ifBlank { "Web Video" }
+                                    val safeTitle = sanitizeFileName(resolvedTitle).ifBlank { "Untitled" }
                                     val label = if (validClipRange != null) {
                                         "${media.label} · ${validClipRange.formatLabel()}"
                                     } else {
@@ -1797,7 +2120,7 @@ fun SdmBrowserPane(
                                         isDirectFile = !media.isStream,
                                         directFileName = "$safeTitle.${if (media.isStream) "mp4" else media.ext}",
                                         customFileName = safeTitle,
-                                        mimeType = if (media.isAudio) "audio/mpeg" else "video/mp4",
+                                        mimeType = if (media.isAudio) "audio/mp4" else "video/mp4",
                                         refererUrl = media.pageUrl,
                                         mediaKind = if (media.isAudio) MediaKind.AUDIO else MediaKind.VIDEO,
                                         clipStartSec = validClipRange?.startSec,
@@ -1828,9 +2151,16 @@ fun SdmBrowserPane(
                                 }
                                 Spacer(Modifier.width(12.dp))
                                 Column(modifier = Modifier.weight(1f)) {
-                                    Text(media.label, color = SdmText, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
                                     Text(
-                                        text = media.url,
+                                        text = resolvedTitle,
+                                        color = SdmText,
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = "${media.label} · ${Uri.parse(media.pageUrl).host?.removePrefix("www.") ?: "Web"}",
                                         color = SdmDim,
                                         fontSize = 11.sp,
                                         maxLines = 1,
@@ -1875,6 +2205,31 @@ private fun SpeedDialTile(
         Text(label, color = SdmDim, fontSize = 11.sp, fontWeight = FontWeight.Medium)
     }
 }
+
+private val VIDEO_DETECT_JS = """
+(function(){
+    if (window.__sdmPlayHooked) return;
+    window.__sdmPlayHooked = true;
+    var report = function(v) {
+        try {
+            if (!v || v.tagName !== 'VIDEO') return;
+            var src = v.currentSrc || v.src || '';
+            var dur = isFinite(v.duration) ? v.duration : 0;
+            if (window.SdmMediaBridge) window.SdmMediaBridge.onVideoPlaying(src, dur);
+        } catch (e) {}
+    };
+    document.addEventListener('play', function(e) { report(e.target); }, true);
+    document.addEventListener('playing', function(e) { report(e.target); }, true);
+    document.addEventListener('loadedmetadata', function(e) {
+        if (e.target && e.target.tagName === 'VIDEO' && (e.target.currentSrc || e.target.src)) {
+            report(e.target);
+        }
+    }, true);
+    document.querySelectorAll('video').forEach(function(v) {
+        if (!v.paused || v.currentSrc || v.src) report(v);
+    });
+})();
+""".trimIndent()
 
 private fun normalizeBrowserInput(raw: String): String {
     val trimmed = raw.trim()

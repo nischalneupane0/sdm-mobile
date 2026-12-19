@@ -49,6 +49,55 @@ object AdBlocker {
         WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
 
     /**
+     * Brave Shields surrogate-redirect engine:
+     * Instead of returning 0 bytes (which triggers anti-adblock walls or stalls video players
+     * waiting on Google IMA / GPT / AdSense), returns tiny safe no-op JS stubs for known ad SDKs.
+     */
+    fun blockedResponseFor(url: String): WebResourceResponse {
+        val lower = url.lowercase()
+        val jsSurrogate = when {
+            lower.contains("adsbygoogle.js") ->
+                "window.adsbygoogle=window.adsbygoogle||{loaded:true,push:function(){}};"
+            lower.contains("gpt.js") || lower.contains("pubads_impl") ->
+                "window.googletag=window.googletag||{cmd:[],apiReady:true,pubadsReady:true,pubads:function(){return{addEventListener:function(){return this;},enableSingleRequest:function(){},collapseEmptyDivs:function(){},setTargeting:function(){return this;},refresh:function(){},getSlots:function(){return[];}};},defineSlot:function(){return{addService:function(){return this;},setTargeting:function(){return this;}};},defineOutOfPageSlot:function(){return{addService:function(){return this;}};},enableServices:function(){},display:function(){},destroySlots:function(){}};"
+            lower.contains("ima3.js") || lower.contains("imasdk.googleapis.com") ->
+                "window.google=window.google||{};window.google.ima=window.google.ima||{AdDisplayContainer:function(){this.initialize=function(){};},AdsLoader:function(){this.addEventListener=function(){};this.requestAds=function(){};this.contentComplete=function(){};},AdsRequest:function(){},AdsRenderingSettings:function(){},AdEvent:{Type:{LOADED:'loaded',STARTED:'started',COMPLETE:'complete',ALL_ADS_COMPLETED:'allAdsCompleted'}},AdErrorEvent:{Type:{AD_ERROR:'adError'}},AdsManagerLoadedEvent:{Type:{ADS_MANAGER_LOADED:'adsManagerLoaded'}},ViewMode:{NORMAL:'normal',FULLSCREEN:'fullscreen'}};"
+            lower.contains("analytics.js") || lower.contains("gtag/js") || lower.contains("gtm.js") ->
+                "window.dataLayer=window.dataLayer||[];window.gtag=window.gtag||function(){};window.ga=window.ga||function(){};"
+            lower.contains("fuckadblock") || lower.contains("blockadblock") || lower.contains("adblock") ->
+                "window.fuckAdBlock={onDetected:function(){return this;},onNotDetected:function(cb){try{cb();}catch(e){}return this;},check:function(){return false;}};window.blockAdBlock=window.fuckAdBlock;window.adBlockDetected=false;window.canRunAds=true;"
+            else -> null
+        }
+        return if (jsSurrogate != null) {
+            WebResourceResponse(
+                "application/javascript",
+                "utf-8",
+                ByteArrayInputStream(jsSurrogate.toByteArray(Charsets.UTF_8))
+            )
+        } else {
+            emptyResponse()
+        }
+    }
+
+    /**
+     * Brave-style URL tracking parameter stripper (removes utm_*, fbclid, gclid, etc.).
+     */
+    fun stripTrackingParams(rawUrl: String): String {
+        val uri = runCatching { Uri.parse(rawUrl) }.getOrNull() ?: return rawUrl
+        val names = runCatching { uri.queryParameterNames }.getOrNull() ?: return rawUrl
+        if (names.isEmpty()) return rawUrl
+        val hasTracker = names.any { it.lowercase() in TRACKING_PARAMS || it.lowercase().startsWith("utm_") }
+        if (!hasTracker) return rawUrl
+        val builder = uri.buildUpon().clearQuery()
+        for (name in names) {
+            val low = name.lowercase()
+            if (low in TRACKING_PARAMS || low.startsWith("utm_")) continue
+            uri.getQueryParameters(name).forEach { v -> builder.appendQueryParameter(name, v) }
+        }
+        return builder.build().toString()
+    }
+
+    /**
      * Returns true if the request URL should be blocked as an ad, popunder, or tracker.
      */
     fun shouldBlock(
@@ -201,12 +250,41 @@ object AdBlocker {
                         '.ytp-ad-overlay-container',
                         '.ytp-ad-message-container',
                         '.ytp-ad-module',
-                        '.video-ads'
+                        '.video-ads',
+                        'ytd-enforcement-message-view-model',
+                        '.fc-ab-root',
+                        '.fc-dialog-overlay',
+                        '[id^="admiral-"]',
+                        '[class*="adblock-modal"]',
+                        '[class*="adblock-overlay"]',
+                        '[id*="adblock-detect"]'
                     ].join(',') + '{ display: none !important; visibility: hidden !important; height: 0 !important; min-height: 0 !important; max-height: 0 !important; opacity: 0 !important; pointer-events: none !important; }';
                     (document.head || document.documentElement).appendChild(style);
                 }
 
-                // Clean dynamically injected ad iframes & invisible click-jacking overlays
+                // Brave-style anti-adblock global flags & popunder window.open guard
+                if (!window.__sdmBraveGuards) {
+                    window.__sdmBraveGuards = true;
+                    try {
+                        Object.defineProperty(window, 'canRunAds', { get: function(){ return true; }, configurable: true });
+                        Object.defineProperty(window, 'isAdBlockActive', { get: function(){ return false; }, configurable: true });
+                        Object.defineProperty(window, 'adblock', { get: function(){ return false; }, configurable: true });
+                    } catch (e) {}
+                    var origOpen = window.open;
+                    window.open = function(url) {
+                        var u = String(url || '').toLowerCase();
+                        if (!u || u === 'about:blank' || u.indexOf('pop') !== -1 ||
+                            u.indexOf('adsterra') !== -1 || u.indexOf('exoclick') !== -1 ||
+                            u.indexOf('propeller') !== -1 || u.indexOf('clickadu') !== -1 ||
+                            u.indexOf('doubleclick') !== -1 || u.indexOf('highcpm') !== -1 ||
+                            u.indexOf('hilltopads') !== -1 || u.indexOf('juicyads') !== -1) {
+                            return null;
+                        }
+                        return origOpen ? origOpen.apply(window, arguments) : null;
+                    };
+                }
+
+                // Clean dynamically injected ad iframes, anti-adblock scroll-locks & click-jacking overlays
                 if (!window.__sdmShieldObserver) {
                     var cleanAds = function() {
                         try {
@@ -233,6 +311,11 @@ object AdBlocker {
                                     el.remove();
                                 }
                             });
+                            // Restore page scroll if an anti-adblock overlay locked body overflow
+                            if (document.body && document.body.style && document.body.style.overflow === 'hidden' &&
+                                document.querySelector('.fc-ab-root, [class*="adblock"], [id*="admiral"]')) {
+                                document.body.style.overflow = '';
+                            }
                         } catch (e) {}
                     };
                     cleanAds();
@@ -242,17 +325,38 @@ object AdBlocker {
                         timer = setTimeout(function() {
                             timer = null;
                             cleanAds();
-                        }, 350);
+                        }, 300);
                     });
                     if (document.body) {
                         window.__sdmShieldObserver.observe(document.body, { childList: true, subtree: true });
                     }
                 }
 
-                // YouTube ad auto-skip & fast-forward helper
+                // Brave JSON-prune scriptlet + YouTube ad auto-skip & enforcement bypass
                 var h = location.hostname || '';
                 if (h.indexOf('youtube.com') !== -1 && !window.__sdmYtShieldInstalled) {
                     window.__sdmYtShieldInstalled = true;
+                    var pruneYtAds = function(obj) {
+                        if (!obj || typeof obj !== 'object') return obj;
+                        try {
+                            if (obj.adPlacements) obj.adPlacements = [];
+                            if (obj.playerAds) obj.playerAds = [];
+                            if (obj.adSlots) obj.adSlots = [];
+                            if (obj.adBreakHeartbeatParams) delete obj.adBreakHeartbeatParams;
+                        } catch (e) {}
+                        return obj;
+                    };
+                    try {
+                        if (window.ytInitialPlayerResponse) pruneYtAds(window.ytInitialPlayerResponse);
+                        var origParse = JSON.parse;
+                        JSON.parse = function(text, reviver) {
+                            var res = origParse.call(JSON, text, reviver);
+                            if (res && typeof res === 'object' && (res.adPlacements || res.playerAds || res.adSlots)) {
+                                pruneYtAds(res);
+                            }
+                            return res;
+                        };
+                    } catch (e) {}
                     setInterval(function() {
                         try {
                             var skip = document.querySelector(
@@ -264,12 +368,22 @@ object AdBlocker {
                                 adPlayer.muted = true;
                                 adPlayer.currentTime = adPlayer.duration;
                             }
+                            var nag = document.querySelector('ytd-enforcement-message-view-model');
+                            if (nag) {
+                                var dlg = nag.closest('tp-yt-paper-dialog');
+                                if (dlg) dlg.remove(); else nag.remove();
+                            }
                         } catch (e) {}
-                    }, 350);
+                    }, 250);
                 }
             } catch (e) {}
         })();
     """
+
+    private val TRACKING_PARAMS = setOf(
+        "fbclid", "gclid", "dclid", "yclid", "msclkid", "mc_cid", "mc_eid",
+        "igshid", "igsh", "ref_src", "ref_url", "_hsenc", "_hsmi", "oly_anon_id", "oly_enc_id"
+    )
 
     private val MAIN_FRAME_AD_PATTERNS = listOf(
         "/popunder",
@@ -528,6 +642,24 @@ object AdBlocker {
         "chartboost.com",
         "tapjoy.com",
         "startappservice.com",
+
+        // Anti-Adblock & Funding Choice Networks
+        "getadmiral.com",
+        "admiral.com",
+        "blockthrough.com",
+        "btloader.com",
+        "fundingchoicesmessages.google.com",
+        "error-report.com",
+        "ad-shield.io",
+        "adshield.io",
+        "exdynsrv.com",
+        "magsrv.com",
+        "bidgear.com",
+        "adsterra.net",
+        "popunder.net",
+        "mc.yandex.ru",
+        "ads.youtube.com",
+        "pixel.facebook.com",
 
         // Trackers & Telemetry
         "quantserve.com",

@@ -6,6 +6,8 @@ import android.app.NotificationManager
 import android.content.Intent
 import android.os.Build
 import android.util.Log
+import androidx.core.app.Person
+import androidx.core.content.LocusIdCompat
 import androidx.core.content.pm.ShortcutInfoCompat
 import androidx.core.content.pm.ShortcutManagerCompat
 import androidx.core.graphics.drawable.IconCompat
@@ -15,7 +17,6 @@ import com.sdm.mobile.storage.CookieStore
 import com.sdm.mobile.storage.StoragePreferences
 import com.sdm.mobile.ui.MainActivity
 import com.yausername.aria2c.Aria2c
-import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -31,9 +32,9 @@ class SdmApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
-        // Allow all 32 parallel workers to reuse persistent HTTP/TLS Keep-Alive sockets
+        // Allow parallel workers to reuse persistent HTTP/TLS Keep-Alive sockets
         System.setProperty("http.keepAlive", "true")
-        System.setProperty("http.maxConnections", "32")
+        System.setProperty("http.maxConnections", "48")
         StoragePreferences.init(this)
         CookieStore.init(this)
         AdBlocker.init(this)
@@ -51,16 +52,26 @@ class SdmApp : Application() {
 
     private fun publishDirectShareShortcut() {
         runCatching {
+            val icon = IconCompat.createWithResource(this, R.mipmap.ic_launcher)
+            val person = Person.Builder()
+                .setName("Download with SDM")
+                .setKey(SHARE_SHORTCUT_ID)
+                .setIcon(icon)
+                .setImportant(true)
+                .build()
             val shortcut = ShortcutInfoCompat.Builder(this, SHARE_SHORTCUT_ID)
-                .setShortLabel("Download with SDM")
+                .setShortLabel("SDM Download")
                 .setLongLabel("Download with SDM")
-                .setIcon(IconCompat.createWithResource(this, R.mipmap.ic_launcher))
+                .setIcon(icon)
+                .setPerson(person)
+                .setLocusId(LocusIdCompat(SHARE_SHORTCUT_ID))
                 .setIntent(Intent(this, MainActivity::class.java).setAction(Intent.ACTION_VIEW))
                 .setCategories(setOf("com.sdm.mobile.category.SHARE_TARGET"))
                 .setLongLived(true)
                 .setRank(0)
                 .build()
             ShortcutManagerCompat.pushDynamicShortcut(this, shortcut)
+            ShortcutManagerCompat.reportShortcutUsed(this, SHARE_SHORTCUT_ID)
         }.onFailure { e ->
             Log.w(TAG, "Could not publish Direct Share shortcut: ${e.message}")
         }
@@ -70,10 +81,9 @@ class SdmApp : Application() {
         appScope.launch {
             try {
                 YoutubeDL.getInstance().init(this@SdmApp)
-                FFmpeg.getInstance().init(this@SdmApp)
                 Aria2c.getInstance().init(this@SdmApp)
                 _engineReady.value = true
-                Log.i(TAG, "SDM engine initialized (yt-dlp + ffmpeg + aria2c)")
+                Log.i(TAG, "SDM engine initialized (yt-dlp + aria2c + native MediaMuxer)")
                 autoUpdateYtDlpIfNeeded()
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to initialize SDM engine", e)

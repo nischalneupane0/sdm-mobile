@@ -22,7 +22,8 @@ data class VideoQuality(
     val fileSizeBytes: Long?,
     val isAudioOnly: Boolean = false,
     val isDirectFile: Boolean = false,
-    val directUrl: String? = null
+    val directUrl: String? = null,
+    val audioUrl: String? = null
 )
 
 data class PlaylistEntry(
@@ -42,6 +43,8 @@ data class VideoInfo(
     val qualities: List<VideoQuality>,
     val isDirectFile: Boolean = false,
     val directFileName: String? = null,
+    val directVideoUrl: String? = null,
+    val directAudioUrl: String? = null,
     val customFileName: String? = null,
     val mimeType: String? = null,
     val mediaKind: MediaKind = MediaKind.VIDEO,
@@ -80,6 +83,8 @@ data class DownloadTask(
     val isAudioOnly: Boolean,
     val isDirectFile: Boolean = false,
     val directFileName: String? = null,
+    val directVideoUrl: String? = null,
+    val directAudioUrl: String? = null,
     val customFileName: String? = null,
     val mimeType: String? = null,
     val refererUrl: String? = null,
@@ -100,8 +105,21 @@ data class DownloadTask(
         get() = clipStartSec != null && clipEndSec != null && clipStartSec >= 0L && clipEndSec > clipStartSec
 }
 
-fun sanitizeFileName(raw: String): String =
-    raw.trim().replace(Regex("[\\\\/:*?\"<>|\\r\\n]+"), "_").take(140)
+fun sanitizeFileName(raw: String): String {
+    val cleaned = raw.trim().replace(Regex("[\\\\/:*?\"<>|\\r\\n]+"), "_")
+    // Android/Linux filesystems allow up to 255 UTF-8 bytes per filename; reserve 15 bytes for extension/suffix.
+    val maxBytes = 240
+    if (cleaned.toByteArray(Charsets.UTF_8).size <= maxBytes) return cleaned
+    val sb = StringBuilder(cleaned.length)
+    var byteCount = 0
+    for (ch in cleaned) {
+        val chBytes = ch.toString().toByteArray(Charsets.UTF_8).size
+        if (byteCount + chBytes > maxBytes) break
+        sb.append(ch)
+        byteCount += chBytes
+    }
+    return sb.toString().trimEnd()
+}
 
 fun formatBytes(bytes: Long?): String {
     if (bytes == null || bytes <= 0L) return ""

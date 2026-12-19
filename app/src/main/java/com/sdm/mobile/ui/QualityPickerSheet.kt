@@ -90,6 +90,7 @@ import com.sdm.mobile.ui.theme.SdmAccent
 import com.sdm.mobile.ui.theme.SdmBorder
 import com.sdm.mobile.ui.theme.SdmDim
 import com.sdm.mobile.ui.theme.SdmError
+import com.sdm.mobile.ui.theme.SdmIsDark
 import com.sdm.mobile.ui.theme.SdmSurface
 import com.sdm.mobile.ui.theme.SdmSurfaceAlt
 import com.sdm.mobile.ui.theme.SdmText
@@ -188,9 +189,9 @@ fun QualityPickerCard(
                             .padding(vertical = 32.dp),
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
-                        CircularProgressIndicator(color = SdmAccent)
+                        CircularProgressIndicator(color = SdmAccent, strokeWidth = 3.dp)
                         Spacer(Modifier.height(14.dp))
-                        Text("Inspecting link…", color = SdmText, fontSize = 14.sp)
+                        Text("Fetching download links & qualities…", color = SdmText, fontSize = 14.sp, fontWeight = FontWeight.Medium)
                         Spacer(Modifier.height(4.dp))
                         Text(
                             text = url,
@@ -491,17 +492,24 @@ fun QualityPickerCard(
 
                     if (supportsClip) {
                         Spacer(Modifier.height(10.dp))
+                        val isDark = SdmIsDark
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(12.dp))
-                                .background(SdmSurfaceAlt)
+                                .background(
+                                    when {
+                                        trimEnabled -> SdmAccent.copy(alpha = if (isDark) 0.20f else 0.12f)
+                                        isDark -> Color(0xFF1F2733)
+                                        else -> SdmSurfaceAlt
+                                    }
+                                )
                                 .border(
-                                    width = 1.dp,
+                                    width = 1.5.dp,
                                     color = when {
-                                        clipError != null -> SdmError.copy(alpha = 0.7f)
-                                        trimEnabled -> SdmAccent.copy(alpha = 0.5f)
-                                        else -> SdmBorder
+                                        clipError != null -> SdmError
+                                        trimEnabled -> SdmAccent
+                                        else -> SdmAccent.copy(alpha = 0.45f)
                                     },
                                     shape = RoundedCornerShape(12.dp)
                                 )
@@ -516,7 +524,7 @@ fun QualityPickerCard(
                                 Icon(
                                     imageVector = Icons.Rounded.ContentCut,
                                     contentDescription = null,
-                                    tint = if (trimEnabled) SdmAccent else SdmDim,
+                                    tint = if (trimEnabled && isDark) Color.White else SdmAccent,
                                     modifier = Modifier.size(18.dp)
                                 )
                                 Spacer(Modifier.width(8.dp))
@@ -751,6 +759,9 @@ fun QualityPickerCard(
 
                     Spacer(Modifier.height(16.dp))
                     val chosen = videoInfo.qualities.getOrNull(selectedIdx)
+                    val isDarkBtn = SdmIsDark
+                    val primaryBtnBg = if (isDarkBtn) Color(0xFFF8FAFC) else Color(0xFF0F172A)
+                    val primaryBtnFg = if (isDarkBtn) Color(0xFF0F172A) else Color(0xFFF8FAFC)
                     Button(
                         onClick = {
                             if (chosen != null && clipError == null) {
@@ -759,13 +770,20 @@ fun QualityPickerCard(
                             }
                         },
                         enabled = chosen != null && clipError == null,
-                        colors = ButtonDefaults.buttonColors(containerColor = SdmAccent),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = primaryBtnBg,
+                            contentColor = primaryBtnFg
+                        ),
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(48.dp)
+                            .height(50.dp)
                     ) {
-                        Icon(Icons.Rounded.Download, contentDescription = null)
+                        Icon(
+                            Icons.Rounded.Download,
+                            contentDescription = null,
+                            tint = if (isDarkBtn) Color(0xFF2563EB) else Color(0xFF60A5FA)
+                        )
                         Spacer(Modifier.width(8.dp))
                         val btnLabel = when {
                             chosen == null -> "Download"
@@ -774,7 +792,8 @@ fun QualityPickerCard(
                         }
                         Text(
                             text = btnLabel,
-                            fontWeight = FontWeight.SemiBold,
+                            color = primaryBtnFg,
+                            fontWeight = FontWeight.ExtraBold,
                             style = MaterialTheme.typography.labelLarge
                         )
                     }

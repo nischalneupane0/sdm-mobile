@@ -114,6 +114,8 @@ object DownloadRepository {
                     isAudioOnly = o.optBoolean("isAudioOnly", false),
                     isDirectFile = o.optBoolean("isDirectFile", false),
                     directFileName = o.optString("directFileName").takeIf { it.isNotBlank() },
+                    directVideoUrl = o.optString("directVideoUrl").takeIf { it.isNotBlank() },
+                    directAudioUrl = o.optString("directAudioUrl").takeIf { it.isNotBlank() },
                     customFileName = o.optString("customFileName").takeIf { it.isNotBlank() },
                     mimeType = o.optString("mimeType").takeIf { it.isNotBlank() },
                     refererUrl = o.optString("refererUrl").takeIf { it.isNotBlank() },
@@ -152,6 +154,8 @@ object DownloadRepository {
                             put("isAudioOnly", t.isAudioOnly)
                             put("isDirectFile", t.isDirectFile)
                             put("directFileName", t.directFileName ?: "")
+                            put("directVideoUrl", t.directVideoUrl ?: "")
+                            put("directAudioUrl", t.directAudioUrl ?: "")
                             put("customFileName", t.customFileName ?: "")
                             put("mimeType", t.mimeType ?: "")
                             put("refererUrl", t.refererUrl ?: "")

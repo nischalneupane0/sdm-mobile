@@ -11,19 +11,69 @@ import com.sdm.mobile.model.formatBytes
 import com.sdm.mobile.storage.CookieStore
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLDecoder
+import java.util.concurrent.ConcurrentHashMap
 import java.util.regex.Pattern
 
 object VideoExtractor {
+
+    private data class CachedInfo(val info: VideoInfo, val timestampMs: Long)
+
+    private const val CACHE_TTL_MS = 5L * 60L * 1000L // 5 minutes
+    private const val MAX_CACHE_ENTRIES = 24
+    private val cacheLock = Any()
+    private val inspectCache = object : LinkedHashMap<String, CachedInfo>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedInfo>?): Boolean =
+            size > MAX_CACHE_ENTRIES
+    }
+    private val inFlight = ConcurrentHashMap<String, Deferred<Result<VideoInfo>>>()
+    private val prefetchScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private fun cacheKey(url: String, cookiesPath: String?, forcePlaylist: Boolean): String =
+        "$url|${cookiesPath.orEmpty()}|$forcePlaylist"
+
+    fun getCached(url: String, cookiesPath: String? = CookieStore.cookiesPathForUrl(url), forcePlaylist: Boolean = false): VideoInfo? {
+        val key = cacheKey(url, cookiesPath, forcePlaylist)
+        synchronized(cacheLock) {
+            val entry = inspectCache[key] ?: return null
+            if (System.currentTimeMillis() - entry.timestampMs > CACHE_TTL_MS) {
+                inspectCache.remove(key)
+                return null
+            }
+            return entry.info
+        }
+    }
+
+    /**
+     * Warms the inspect cache in the background (e.g. when the user opens a video page in the browser)
+     * so tapping Download displays qualities instantaneously.
+     */
+    fun prefetch(url: String, cookiesPath: String? = CookieStore.cookiesPathForUrl(url)) {
+        if (url.isBlank() || (!url.startsWith("http://") && !url.startsWith("https://"))) return
+        if (getCached(url, cookiesPath, forcePlaylist = false) != null) return
+        val key = cacheKey(url, cookiesPath, forcePlaylist = false)
+        if (inFlight.containsKey(key)) return
+        prefetchScope.launch {
+            runCatching { inspect(url, cookiesPath = cookiesPath, forcePlaylist = false) }
+        }
+    }
+
+    fun clearCache() {
+        synchronized(cacheLock) { inspectCache.clear() }
+    }
 
     private val URL_REGEX = Pattern.compile(
         "(https?://[\\w\\-._~:/?#\\[\\]@!$&'()*+,;=%]+)",
@@ -72,7 +122,42 @@ object VideoExtractor {
     suspend fun inspect(
         url: String,
         cookiesPath: String? = CookieStore.cookiesPathForUrl(url),
-        forcePlaylist: Boolean = false
+        forcePlaylist: Boolean = false,
+        bypassCache: Boolean = false
+    ): Result<VideoInfo> {
+        val key = cacheKey(url, cookiesPath, forcePlaylist)
+        if (!bypassCache) {
+            getCached(url, cookiesPath, forcePlaylist)?.let { return Result.success(it) }
+            inFlight[key]?.let { existing ->
+                return existing.await()
+            }
+        }
+
+        val deferred = prefetchScope.async {
+            inspectUncached(url, cookiesPath, forcePlaylist).also { res ->
+                res.getOrNull()?.let { info ->
+                    synchronized(cacheLock) {
+                        inspectCache[key] = CachedInfo(info, System.currentTimeMillis())
+                    }
+                }
+            }
+        }
+        val prev = inFlight.putIfAbsent(key, deferred)
+        if (prev != null && !bypassCache) {
+            deferred.cancel()
+            return prev.await()
+        }
+        return try {
+            deferred.await()
+        } finally {
+            inFlight.remove(key, deferred)
+        }
+    }
+
+    private suspend fun inspectUncached(
+        url: String,
+        cookiesPath: String?,
+        forcePlaylist: Boolean
     ): Result<VideoInfo> =
         withContext(Dispatchers.IO) {
             runCatching {
@@ -195,9 +280,16 @@ object VideoExtractor {
         val formats = info.formats.orEmpty()
         val durationSec = info.duration.toLong().coerceAtLeast(0L)
 
-        val bestAudioFmt = formats
-            .filter { it.vcodec == "none" && it.acodec != "none" }
+        val audioFormats = formats.filter { it.vcodec == "none" && it.acodec != "none" }
+        val bestAacAudioFmt = audioFormats
+            .filter {
+                val ac = it.acodec?.lowercase().orEmpty()
+                val ex = it.ext?.lowercase().orEmpty()
+                ex == "m4a" || ac.startsWith("mp4a") || ac.contains("aac")
+            }
             .maxByOrNull { it.abr }
+        val bestAudioFmt = bestAacAudioFmt ?: audioFormats.maxByOrNull { it.abr }
+        val bestAudioDirectUrl = bestAudioFmt?.url?.takeIf { isDirectHttpStream(it) }
 
         val chosenByRes = linkedMapOf<Int, com.yausername.youtubedl_android.mapper.VideoFormat>()
         val videoFormats = formats
@@ -220,22 +312,27 @@ object VideoExtractor {
             chosenByRes[res] = f
         }
 
-        // Probe audio + all missing video CDN Content-Lengths in a single parallel batch (max ~1.5s)
+        // Fast size estimation: only probe HTTP Content-Length for formats with no size/bitrate metadata (max 800ms)
         val (probedAudioSize, probedVideoSizes) = coroutineScope {
-            val audioDeferred = async(Dispatchers.IO) {
-                bestAudioFmt?.let { f ->
-                    estimateFormatBytes(f, durationSec, fallbackKbps = null)
-                        ?: probeContentLength(f.url, refererUrl ?: url)
+            val audioEst = bestAudioFmt?.let { estimateFormatBytes(it, durationSec, fallbackKbps = null) }
+            val audioDeferred = if (audioEst != null) null else async(Dispatchers.IO) {
+                bestAudioFmt?.let { probeContentLength(it.url, refererUrl ?: url) }
+            }
+            val knownVideoSizes = mutableMapOf<Int, Long?>()
+            val missingVideoDeferreds = mutableListOf<Deferred<Pair<Int, Long?>>>()
+            for ((res, f) in chosenByRes) {
+                val est = estimateFormatBytes(f, durationSec, fallbackKbps = null)
+                if (est != null) {
+                    knownVideoSizes[res] = est
+                } else {
+                    missingVideoDeferreds += async(Dispatchers.IO) {
+                        res to probeContentLength(f.url, refererUrl ?: url)
+                    }
                 }
             }
-            val videoDeferreds = chosenByRes.entries.map { (res, f) ->
-                async(Dispatchers.IO) {
-                    val est = estimateFormatBytes(f, durationSec, fallbackKbps = null)
-                    val exact = est ?: probeContentLength(f.url, refererUrl ?: url)
-                    res to exact
-                }
-            }
-            audioDeferred.await() to videoDeferreds.awaitAll().toMap()
+            val finalAudio = audioEst ?: audioDeferred?.await()
+            missingVideoDeferreds.awaitAll().forEach { (res, sz) -> knownVideoSizes[res] = sz }
+            finalAudio to knownVideoSizes
         }
         val bestAudioSize = probedAudioSize
             ?: if (durationSec > 0L) ((128.0 * 1000.0 / 8.0) * durationSec).toLong() else null
@@ -259,6 +356,9 @@ object VideoExtractor {
                 "${f.formatId}+bestaudio[ext=m4a]/${f.formatId}+bestaudio/bv*+ba/b"
             }
 
+            val directVidUrl = f.url?.takeIf { isDirectHttpStream(it) }
+            val pairedAudioUrl = if (!hasAudio && directVidUrl != null) bestAudioDirectUrl else null
+
             val tier = when {
                 res >= 2160 -> "4K"
                 res >= 1440 -> "2K"
@@ -279,7 +379,9 @@ object VideoExtractor {
                     .joinToString(" · "),
                 height = res,
                 ext = "mp4",
-                fileSizeBytes = estSize
+                fileSizeBytes = estSize,
+                directUrl = directVidUrl,
+                audioUrl = pairedAudioUrl
             )
         }
 
@@ -300,19 +402,22 @@ object VideoExtractor {
         }
 
         qualities += VideoQuality(
-            id = "audio_mp3",
-            formatSelector = "bestaudio/best",
-            label = "Audio Only (MP3)",
-            detail = bestAudioSize?.let { "MP3 · ~${formatBytes(it)}" } ?: "MP3",
+            id = "audio_m4a",
+            formatSelector = "bestaudio[ext=m4a]/bestaudio/best",
+            label = "Audio Only (M4A)",
+            detail = bestAudioSize?.let { "M4A · ~${formatBytes(it)}" } ?: "M4A",
             height = 0,
-            ext = "mp3",
+            ext = "m4a",
             fileSizeBytes = bestAudioSize,
-            isAudioOnly = true
+            isAudioOnly = true,
+            directUrl = bestAudioDirectUrl
         )
 
+        val rawTitle = info.title?.trim()
+        val resolvedTitle = if (isGenericStreamTitle(rawTitle)) "Untitled" else rawTitle!!
         return VideoInfo(
             url = url,
-            title = info.title?.takeIf { it.isNotBlank() } ?: "Untitled Media",
+            title = resolvedTitle,
             extractor = info.extractorKey?.takeIf { it.isNotBlank() } ?: "Web",
             durationSec = info.duration.toLong(),
             thumbnailUrl = info.thumbnail,
@@ -400,7 +505,7 @@ object VideoExtractor {
             VideoQuality("pl_1080", "bv*[height<=1080]+ba[ext=m4a]/bv*[height<=1080]+ba/b[height<=1080]/bv*+ba/b", "1080p (Full HD)", "MP4", 1080, "mp4", null),
             VideoQuality("pl_720", "bv*[height<=720]+ba[ext=m4a]/bv*[height<=720]+ba/b[height<=720]/bv*+ba/b", "720p (HD)", "MP4", 720, "mp4", null),
             VideoQuality("pl_480", "bv*[height<=480]+ba[ext=m4a]/bv*[height<=480]+ba/b[height<=480]/bv*+ba/b", "480p (SD)", "MP4", 480, "mp4", null),
-            VideoQuality("pl_mp3", "bestaudio/best", "Audio Only (MP3)", "MP3", 0, "mp3", null, isAudioOnly = true)
+            VideoQuality("pl_m4a", "bestaudio[ext=m4a]/bestaudio/best", "Audio Only (M4A)", "M4A", 0, "m4a", null, isAudioOnly = true)
         )
 
         return VideoInfo(
@@ -455,12 +560,19 @@ object VideoExtractor {
         // Strip HTML comments so commented-out <video> tags aren't falsely picked up
         val cleanHtml = Regex("<!--[\\s\\S]*?-->").replace(html, "")
 
-        val pageTitle = Regex("<title[^>]*>([^<]+)</title>", RegexOption.IGNORE_CASE)
+        val ogTitle = Regex(
+            "<meta[^>]+(?:property|name)=[\"']og:title[\"'][^>]+content=[\"']([^\"']+)[\"']",
+            RegexOption.IGNORE_CASE
+        ).find(cleanHtml)?.groupValues?.get(1)?.trim()
+            ?.replace("&amp;", "&")?.replace("&#39;", "'")?.replace("&quot;", "\"")
+            ?.takeIf { !isGenericStreamTitle(it) }
+
+        val htmlTitle = Regex("<title[^>]*>([^<]+)</title>", RegexOption.IGNORE_CASE)
             .find(cleanHtml)?.groupValues?.get(1)?.trim()
             ?.replace("&amp;", "&")?.replace("&#39;", "'")?.replace("&quot;", "\"")
-            ?.takeIf { it.isNotBlank() }
-            ?: Uri.parse(pageUrl).host
-            ?: "Web Video"
+            ?.takeIf { !isGenericStreamTitle(it) }
+
+        val pageTitle = ogTitle ?: htmlTitle ?: "Untitled"
 
         val ogImage = Regex(
             "<meta[^>]+(?:property|name)=[\"']og:image[\"'][^>]+content=[\"']([^\"']+)[\"']",
@@ -530,8 +642,9 @@ object VideoExtractor {
             runCatching { inspectWithYtDlp(streamUrl, cookiesPath, refererUrl = pageUrl) }
                 .getOrNull()
                 ?.let { info ->
+                    val chosenTitle = if (isGenericStreamTitle(info.title)) pageTitle else info.title
                     return info.copy(
-                        title = if (info.title == "Untitled Media") pageTitle else info.title,
+                        title = chosenTitle,
                         thumbnailUrl = info.thumbnailUrl ?: thumbnail,
                         extractor = Uri.parse(pageUrl).host?.removePrefix("www.") ?: "Web Page",
                         refererUrl = pageUrl
@@ -728,8 +841,8 @@ object VideoExtractor {
             conn = (URL(mediaUrl).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
                 instanceFollowRedirects = true
-                connectTimeout = 1500
-                readTimeout = 1500
+                connectTimeout = 800
+                readTimeout = 800
                 setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36")
                 setRequestProperty("Range", "bytes=0-0")
                 if (!referer.isNullOrBlank()) setRequestProperty("Referer", referer)
@@ -806,6 +919,28 @@ object VideoExtractor {
         }
     }
 
+    private val GENERIC_STREAM_TITLES = setOf(
+        "hls", "dash", "master", "index", "playlist", "chunklist", "manifest",
+        "stream", "video", "media", "audio", "playback", "player", "embed",
+        "untitled", "untitled media", "web video", "new tab", "new incognito tab",
+        "about:blank", "m3u8", "mpd", "mp4"
+    )
+
+    fun isGenericStreamTitle(raw: String?): Boolean {
+        val cleaned = raw?.trim().orEmpty()
+        if (cleaned.isBlank()) return true
+        val lower = cleaned.lowercase()
+        if (lower in GENERIC_STREAM_TITLES) return true
+        if (lower.startsWith("http://") || lower.startsWith("https://")) return true
+        if (lower.startsWith("hls ") || lower.startsWith("hls_") || lower.startsWith("hls-") ||
+            lower.endsWith(".m3u8") || lower.endsWith(".mpd")
+        ) return true
+        return false
+    }
+
+    fun resolveCleanTitle(vararg candidates: String?): String =
+        candidates.firstOrNull { !isGenericStreamTitle(it) }?.trim() ?: "Untitled"
+
     fun isYouTubeUrl(url: String): Boolean {
         val host = Uri.parse(url).host?.lowercase().orEmpty()
         return host == "youtu.be" || host.endsWith("youtube.com") || host.endsWith("youtube-nocookie.com")
@@ -880,14 +1015,22 @@ object VideoExtractor {
      * Checks if `url` points directly to a downloadable file (APK, MP3, MP4, ZIP, PDF, etc.)
      * rather than an HTML webpage.
      */
+    private fun isDirectHttpStream(url: String?): Boolean {
+        if (url.isNullOrBlank()) return false
+        val lower = url.lowercase()
+        if (!lower.startsWith("http://") && !lower.startsWith("https://")) return false
+        if (lower.contains(".m3u8") || lower.contains(".mpd") || lower.contains("manifest.googlevideo.com")) return false
+        return true
+    }
+
     private fun probeDirectFile(url: String): VideoInfo? {
         var conn: HttpURLConnection? = null
         return try {
             conn = (URL(url).openConnection() as HttpURLConnection).apply {
                 requestMethod = "HEAD"
                 instanceFollowRedirects = true
-                connectTimeout = 7000
-                readTimeout = 7000
+                connectTimeout = 3000
+                readTimeout = 3000
                 setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36")
             }
             val code = conn.responseCode
@@ -984,7 +1127,7 @@ object VideoExtractor {
     }
 
     private fun sanitizeFileName(name: String): String =
-        name.replace(Regex("[\\\\/:*?\"<>|]"), "_").take(140)
+        com.sdm.mobile.model.sanitizeFileName(name)
 
     private fun classifyKind(ext: String, mime: String): MediaKind = when {
         ext in setOf("apk", "apkm", "xapk", "aab") || mime.contains("android.package-archive") -> MediaKind.APP

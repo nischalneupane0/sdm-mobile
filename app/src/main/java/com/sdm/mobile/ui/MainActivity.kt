@@ -39,12 +39,15 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.InsertDriveFile
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Android
 import androidx.compose.material.icons.rounded.Audiotrack
 import androidx.compose.material.icons.rounded.ClearAll
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Delete
@@ -107,6 +110,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
@@ -119,6 +123,8 @@ import androidx.core.graphics.drawable.toBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -140,6 +146,7 @@ import com.sdm.mobile.ui.theme.SdmAccent
 import com.sdm.mobile.ui.theme.SdmBorder
 import com.sdm.mobile.ui.theme.SdmDim
 import com.sdm.mobile.ui.theme.SdmError
+import com.sdm.mobile.ui.theme.SdmIsDark
 import com.sdm.mobile.ui.theme.SdmSuccess
 import com.sdm.mobile.ui.theme.SdmSurface
 import com.sdm.mobile.ui.theme.SdmSurfaceAlt
@@ -154,19 +161,46 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
+    private var externalBrowserUrl by mutableStateOf<String?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        externalBrowserUrl = intent?.getStringExtra(EXTRA_OPEN_BROWSER_URL)
         setContent {
             SdmTheme {
-                SdmMainScreen()
+                SdmMainScreen(
+                    externalBrowserUrl = externalBrowserUrl,
+                    onExternalBrowserUrlConsumed = { externalBrowserUrl = null }
+                )
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        intent.getStringExtra(EXTRA_OPEN_BROWSER_URL)?.let { url ->
+            externalBrowserUrl = url
+        }
+    }
+
+    companion object {
+        const val EXTRA_OPEN_BROWSER_URL = "extra_open_browser_url"
+
+        fun createOpenBrowserIntent(context: Context, url: String): Intent =
+            Intent(context, MainActivity::class.java).apply {
+                putExtra(EXTRA_OPEN_BROWSER_URL, url)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            }
     }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun SdmMainScreen() {
+private fun SdmMainScreen(
+    externalBrowserUrl: String? = null,
+    onExternalBrowserUrlConsumed: () -> Unit = {}
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val tasks by DownloadRepository.tasks.collectAsState()
@@ -178,6 +212,7 @@ private fun SdmMainScreen() {
     val savedCookieSites by CookieStore.savedSites.collectAsState()
     val defaultPlayerPkg by StoragePreferences.defaultPlayerPackage.collectAsState()
     val defaultPlayerLabel by StoragePreferences.defaultPlayerLabel.collectAsState()
+    val themeMode by StoragePreferences.themeMode.collectAsState()
 
     var urlInput by remember { mutableStateOf("") }
     // Bottom nav tab: 0 = Downloads, 1 = Browser (persistent WebView kept alive across switches)
@@ -191,6 +226,12 @@ private fun SdmMainScreen() {
         if (!url.isNullOrBlank()) browserPendingUrl = url
         browserInitialized = true
         mainTab = 1
+    }
+
+    LaunchedEffect(externalBrowserUrl) {
+        val target = externalBrowserUrl ?: return@LaunchedEffect
+        openInBrowserTab(url = target)
+        onExternalBrowserUrlConsumed()
     }
 
     // 0 = All, 1 = Active, 2 = Completed, 3 = Paused / Stopped
@@ -263,11 +304,25 @@ private fun SdmMainScreen() {
 
     LaunchedEffect(inspectUrl, retryNonce, inspectForcePlaylist, inspectIncognito) {
         val target = inspectUrl ?: return@LaunchedEffect
+        val cookiesPath = if (inspectIncognito) null else CookieStore.cookiesPathForUrl(target)
+        val cached = if (retryNonce == 0) {
+            VideoExtractor.getCached(target, cookiesPath = cookiesPath, forcePlaylist = inspectForcePlaylist)
+        } else null
+        if (cached != null) {
+            inspectInfo = cached
+            inspectError = null
+            inspectLoading = false
+            return@LaunchedEffect
+        }
         inspectLoading = true
         inspectError = null
         inspectInfo = null
-        val cookiesPath = if (inspectIncognito) null else CookieStore.cookiesPathForUrl(target)
-        VideoExtractor.inspect(target, cookiesPath = cookiesPath, forcePlaylist = inspectForcePlaylist)
+        VideoExtractor.inspect(
+            target,
+            cookiesPath = cookiesPath,
+            forcePlaylist = inspectForcePlaylist,
+            bypassCache = retryNonce > 0
+        )
             .onSuccess {
                 inspectInfo = it
                 inspectLoading = false
@@ -315,19 +370,44 @@ private fun SdmMainScreen() {
                 TopAppBar(
                     title = {
                         Column {
-                            Text(
-                                text = "SDM",
-                                fontWeight = FontWeight.ExtraBold,
-                                fontSize = 19.sp,
-                                color = SdmText
-                            )
-                            Text(
-                                text = if (engineReady) "$storageFolder · ${connections}x" else "Initializing engine…",
-                                color = SdmDim,
-                                fontSize = 11.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    text = "SDM",
+                                    fontWeight = FontWeight.ExtraBold,
+                                    fontSize = 19.sp,
+                                    color = SdmText
+                                )
+                                Spacer(Modifier.width(7.dp))
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(5.dp))
+                                        .background(SdmAccent.copy(alpha = 0.18f))
+                                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                                ) {
+                                    Text(
+                                        text = "${connections}x",
+                                        color = SdmAccent,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(6.dp)
+                                        .clip(CircleShape)
+                                        .background(if (engineReady) SdmSuccess else SdmWarn)
+                                )
+                                Spacer(Modifier.width(5.dp))
+                                Text(
+                                    text = if (engineReady) storageFolder else "Initializing engine…",
+                                    color = SdmDim,
+                                    fontSize = 11.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         }
                     },
                     actions = {
@@ -510,6 +590,17 @@ private fun SdmMainScreen() {
             Spacer(Modifier.height(14.dp))
 
             // Link Input Bar
+            val submitUrlInput = {
+                val cleaned = VideoExtractor.extractUrl(urlInput)
+                if (cleaned != null) {
+                    inspectIncognito = false
+                    inspectForcePlaylist = false
+                    retryNonce = 0
+                    inspectUrl = cleaned
+                } else {
+                    Toast.makeText(context, "Enter a valid http(s) link", Toast.LENGTH_SHORT).show()
+                }
+            }
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
@@ -517,23 +608,34 @@ private fun SdmMainScreen() {
                 OutlinedTextField(
                     value = urlInput,
                     onValueChange = { urlInput = it },
-                    placeholder = { Text("Paste any video, music, app, or file link…", maxLines = 1, fontSize = 13.sp) },
+                    placeholder = { Text("Paste any link to download…", maxLines = 1, fontSize = 13.sp) },
                     leadingIcon = { Icon(Icons.Rounded.Link, contentDescription = null, tint = SdmDim) },
                     trailingIcon = {
-                        IconButton(onClick = {
-                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            val clip = cm.primaryClip?.getItemAt(0)?.text?.toString()
-                            val extracted = VideoExtractor.extractUrl(clip)
-                            if (extracted != null) {
-                                urlInput = extracted
-                            } else {
-                                Toast.makeText(context, "No link in clipboard", Toast.LENGTH_SHORT).show()
+                        if (urlInput.isNotBlank()) {
+                            IconButton(onClick = { urlInput = "" }) {
+                                Icon(Icons.Rounded.Close, contentDescription = "Clear", tint = SdmDim)
                             }
-                        }) {
-                            Icon(Icons.Rounded.ContentPaste, contentDescription = "Paste", tint = SdmDim)
+                        } else {
+                            IconButton(onClick = {
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                val clip = cm.primaryClip?.getItemAt(0)?.text?.toString()
+                                val extracted = VideoExtractor.extractUrl(clip)
+                                if (extracted != null) {
+                                    urlInput = extracted
+                                } else {
+                                    Toast.makeText(context, "No link in clipboard", Toast.LENGTH_SHORT).show()
+                                }
+                            }) {
+                                Icon(Icons.Rounded.ContentPaste, contentDescription = "Paste", tint = SdmDim)
+                            }
                         }
                     },
                     singleLine = true,
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Uri,
+                        imeAction = ImeAction.Go
+                    ),
+                    keyboardActions = KeyboardActions(onGo = { submitUrlInput() }),
                     shape = RoundedCornerShape(12.dp),
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedBorderColor = SdmAccent,
@@ -545,16 +647,7 @@ private fun SdmMainScreen() {
                 )
                 Spacer(Modifier.width(8.dp))
                 Button(
-                    onClick = {
-                        val cleaned = VideoExtractor.extractUrl(urlInput)
-                        if (cleaned != null) {
-                            inspectIncognito = false
-                            inspectForcePlaylist = false
-                            inspectUrl = cleaned
-                        } else {
-                            Toast.makeText(context, "Enter a valid http(s) link", Toast.LENGTH_SHORT).show()
-                        }
-                    },
+                    onClick = submitUrlInput,
                     colors = ButtonDefaults.buttonColors(containerColor = SdmAccent),
                     shape = RoundedCornerShape(12.dp),
                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 15.dp)
@@ -614,15 +707,27 @@ private fun SdmMainScreen() {
                 ) {
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
-                        modifier = Modifier.padding(horizontal = 24.dp)
+                        modifier = Modifier.padding(horizontal = 28.dp)
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Inbox,
-                            contentDescription = null,
-                            tint = SdmBorder,
-                            modifier = Modifier.size(64.dp)
-                        )
-                        Spacer(Modifier.height(10.dp))
+                        Box(
+                            modifier = Modifier
+                                .size(76.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    Brush.linearGradient(
+                                        colors = listOf(SdmAccent.copy(alpha = 0.22f), SdmAccent.copy(alpha = 0.06f))
+                                    )
+                                ),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Download,
+                                contentDescription = null,
+                                tint = SdmAccent,
+                                modifier = Modifier.size(36.dp)
+                            )
+                        }
+                        Spacer(Modifier.height(14.dp))
                         Text(emptyTitle, color = SdmText, fontSize = 18.sp, fontWeight = FontWeight.Bold)
                         Spacer(Modifier.height(6.dp))
                         Text(
@@ -742,7 +847,7 @@ private fun SdmMainScreen() {
                         video.directFileName
                     }
                     val task = DownloadTask(
-                        url = quality.directUrl ?: video.url,
+                        url = if (quality.isDirectFile) (quality.directUrl ?: video.url) else video.url,
                         title = chosenName,
                         extractor = video.extractor,
                         thumbnailUrl = video.thumbnailUrl,
@@ -751,8 +856,10 @@ private fun SdmMainScreen() {
                         isAudioOnly = quality.isAudioOnly,
                         isDirectFile = quality.isDirectFile,
                         directFileName = resolvedDirectName,
+                        directVideoUrl = if (!quality.isDirectFile) quality.directUrl else null,
+                        directAudioUrl = if (!quality.isDirectFile) quality.audioUrl else null,
                         customFileName = chosenName,
-                        mimeType = video.mimeType,
+                        mimeType = if (quality.isAudioOnly) "audio/mp4" else video.mimeType,
                         refererUrl = video.refererUrl,
                         mediaKind = video.mediaKind,
                         clipStartSec = clipRange?.startSec,
@@ -987,6 +1094,29 @@ private fun SdmMainScreen() {
                                 Text(defaultPlayerLabel, color = SdmText, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
                             }
                             Text("Change", color = SdmAccent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = SdmSurfaceAlt,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(12.dp)) {
+                            Text("App theme", color = SdmDim, fontSize = 11.sp)
+                            Spacer(Modifier.height(6.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                listOf(
+                                    StoragePreferences.THEME_SYSTEM to "System",
+                                    StoragePreferences.THEME_LIGHT to "Light",
+                                    StoragePreferences.THEME_DARK to "Dark"
+                                ).forEach { (modeValue, modeLabel) ->
+                                    FilterChip(
+                                        selected = themeMode == modeValue,
+                                        onClick = { StoragePreferences.setThemeMode(context, modeValue) },
+                                        label = { Text(modeLabel, fontSize = 12.sp) }
+                                    )
+                                }
+                            }
                         }
                     }
                     Surface(
@@ -1245,53 +1375,95 @@ private fun SpeedDashboardCard(
     completedCount: Int,
     samples: List<Long>
 ) {
+    val isDark = SdmIsDark
+    val cardGradient = if (isDark) {
+        if (activeCount > 0) listOf(Color(0xFF212D40), Color(0xFF1D222C))
+        else listOf(Color(0xFF262A33), Color(0xFF1E2128))
+    } else {
+        if (activeCount > 0) listOf(Color(0xFFEFF6FF), Color(0xFFFFFFFF))
+        else listOf(Color(0xFFFFFFFF), Color(0xFFF6F9FD))
+    }
+    val activeSpeedColor = if (isDark) Color(0xFF60A5FA) else SdmAccent
     Surface(
-        shape = RoundedCornerShape(14.dp),
-        color = SdmSurface,
-        border = BorderStroke(1.dp, SdmBorder),
-        modifier = Modifier.fillMaxWidth()
+        shape = RoundedCornerShape(18.dp),
+        color = Color.Transparent,
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (activeCount > 0) SdmAccent.copy(alpha = 0.55f) else SdmBorder
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(18.dp))
+            .background(Brush.linearGradient(colors = cardGradient))
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 12.dp),
+                .padding(horizontal = 16.dp, vertical = 14.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Column(modifier = Modifier.weight(1f)) {
-                Text("Download speed", color = SdmDim, fontSize = 11.sp)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Download speed", color = SdmDim, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                    if (activeCount > 0) {
+                        Spacer(Modifier.width(7.dp))
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(5.dp))
+                                .background(SdmSuccess.copy(alpha = 0.20f))
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                        ) {
+                            Text("LIVE", color = SdmSuccess, fontSize = 9.sp, fontWeight = FontWeight.ExtraBold)
+                        }
+                    }
+                }
+                Spacer(Modifier.height(2.dp))
                 Text(
                     text = totalSpeedText,
-                    color = SdmText,
-                    fontSize = 20.sp,
-                    fontWeight = FontWeight.Bold
+                    color = if (activeCount > 0) activeSpeedColor else SdmText,
+                    fontSize = 24.sp,
+                    fontWeight = FontWeight.ExtraBold
                 )
-                Text(
-                    text = "$activeCount active · $completedCount completed",
-                    color = SdmDim,
-                    fontSize = 11.sp
-                )
+                Spacer(Modifier.height(6.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    StatMiniPill(
+                        label = "$activeCount Active",
+                        dotColor = if (activeCount > 0) SdmAccent else SdmDim
+                    )
+                    StatMiniPill(
+                        label = "$completedCount Done",
+                        dotColor = SdmSuccess
+                    )
+                }
             }
+            val sparkAccent = SdmAccent
+            val sparkLineColor = if (activeCount > 0) activeSpeedColor else sparkAccent
             Canvas(
                 modifier = Modifier
-                    .width(128.dp)
-                    .height(44.dp)
+                    .width(126.dp)
+                    .height(52.dp)
             ) {
                 val maxVal = (samples.maxOrNull() ?: 0L).coerceAtLeast(1024L * 100L)
                 val stepX = if (samples.size > 1) size.width / (samples.size - 1) else size.width
                 val linePath = Path()
                 val fillPath = Path()
+                var lastX = 0f
+                var lastY = size.height - 2f
 
                 samples.forEachIndexed { i, v ->
                     val x = i * stepX
-                    val y = size.height - ((v.toFloat() / maxVal.toFloat()).coerceIn(0f, 1f) * (size.height - 4f)) - 2f
+                    val y = size.height - ((v.toFloat() / maxVal.toFloat()).coerceIn(0f, 1f) * (size.height - 8f)) - 4f
                     if (i == 0) {
                         linePath.moveTo(x, y)
                         fillPath.moveTo(x, size.height)
                         fillPath.lineTo(x, y)
                     } else {
-                        linePath.lineTo(x, y)
-                        fillPath.lineTo(x, y)
+                        val midX = (lastX + x) / 2f
+                        linePath.cubicTo(midX, lastY, midX, y, x, y)
+                        fillPath.cubicTo(midX, lastY, midX, y, x, y)
                     }
+                    lastX = x
+                    lastY = y
                 }
                 fillPath.lineTo(size.width, size.height)
                 fillPath.close()
@@ -1299,16 +1471,63 @@ private fun SpeedDashboardCard(
                 drawPath(
                     path = fillPath,
                     brush = Brush.verticalGradient(
-                        colors = listOf(SdmAccent.copy(alpha = 0.35f), Color.Transparent)
+                        colors = listOf(sparkAccent.copy(alpha = 0.38f), Color.Transparent)
                     )
                 )
                 drawPath(
                     path = linePath,
-                    color = SdmAccent,
-                    style = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+                    color = sparkLineColor,
+                    style = Stroke(width = 2.4.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
                 )
+                if (activeCount > 0) {
+                    drawCircle(
+                        color = sparkLineColor.copy(alpha = 0.32f),
+                        radius = 6.dp.toPx(),
+                        center = Offset(lastX, lastY)
+                    )
+                    drawCircle(
+                        color = Color.White,
+                        radius = 2.6.dp.toPx(),
+                        center = Offset(lastX, lastY)
+                    )
+                }
             }
         }
+    }
+}
+
+@Composable
+private fun StatMiniPill(label: String, dotColor: Color) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .clip(RoundedCornerShape(6.dp))
+            .background(SdmWindow.copy(alpha = 0.65f))
+            .padding(horizontal = 7.dp, vertical = 3.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .size(6.dp)
+                .clip(CircleShape)
+                .background(dotColor)
+        )
+        Spacer(Modifier.width(5.dp))
+        Text(label, color = SdmDim, fontSize = 10.5.sp, fontWeight = FontWeight.Medium)
+    }
+}
+
+private fun sourceAccentColor(extractor: String): Color {
+    val low = extractor.lowercase()
+    return when {
+        low.contains("youtube") -> Color(0xFFFF4E45)
+        low.contains("instagram") -> Color(0xFFE1306C)
+        low.contains("facebook") || low.contains("fb") -> Color(0xFF3B82F6)
+        low.contains("tiktok") -> Color(0xFF25F4EE)
+        low.contains("twitter") || low == "x" -> Color(0xFF38BDF8)
+        low.contains("reddit") -> Color(0xFFFF6314)
+        low.contains("audio") || low.contains("music") -> Color(0xFFF472B6)
+        low.contains("apk") || low.contains("app") -> Color(0xFF34D399)
+        else -> Color(0xFF3584E4)
     }
 }
 
@@ -1332,11 +1551,20 @@ private fun DownloadTaskCard(
     val isFailed = task.status == DownloadStatus.FAILED || task.status == DownloadStatus.CANCELLED
     val isDone = task.status == DownloadStatus.COMPLETED
     var menuExpanded by remember { mutableStateOf(false) }
+    val pct = (task.progress * 100).toInt()
+    val srcTint = remember(task.extractor) { sourceAccentColor(task.extractor) }
 
     Surface(
-        shape = RoundedCornerShape(16.dp),
+        shape = RoundedCornerShape(18.dp),
         color = SdmSurface,
-        border = BorderStroke(1.dp, if (isActive) SdmAccent.copy(alpha = 0.45f) else SdmBorder),
+        border = BorderStroke(
+            width = 1.dp,
+            color = when {
+                isActive -> SdmAccent.copy(alpha = 0.55f)
+                isFailed -> SdmError.copy(alpha = 0.45f)
+                else -> SdmBorder
+            }
+        ),
         modifier = Modifier
             .fillMaxWidth()
             .then(
@@ -1344,53 +1572,100 @@ private fun DownloadTaskCard(
             )
     ) {
         Column(modifier = Modifier.padding(14.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                if (!task.thumbnailUrl.isNullOrBlank()) {
-                    AsyncImage(
-                        model = task.thumbnailUrl,
-                        contentDescription = task.title,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier
-                            .size(width = 84.dp, height = 52.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(Color.Black)
-                    )
-                } else {
-                    val (icon, tint) = when (task.mediaKind) {
-                        MediaKind.APP -> Icons.Rounded.Android to Color(0xFF34D399)
-                        MediaKind.AUDIO -> Icons.Rounded.Audiotrack to Color(0xFFF472B6)
-                        MediaKind.VIDEO -> Icons.Rounded.Movie to Color(0xFFA78BFA)
-                        MediaKind.ARCHIVE -> Icons.Rounded.FolderZip to Color(0xFFFBBF24)
-                        MediaKind.DOCUMENT -> Icons.Rounded.Description to Color(0xFF38BDF8)
-                        MediaKind.IMAGE -> Icons.Rounded.Image to Color(0xFFFB7185)
-                        MediaKind.FILE -> Icons.AutoMirrored.Rounded.InsertDriveFile to SdmAccent
-                    }
-                    Box(
-                        modifier = Modifier
-                            .size(52.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(tint.copy(alpha = 0.16f)),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(26.dp))
+            Row(verticalAlignment = Alignment.Top) {
+                Box(
+                    modifier = Modifier
+                        .size(width = 96.dp, height = 60.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(SdmSurfaceAlt),
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (!task.thumbnailUrl.isNullOrBlank()) {
+                        AsyncImage(
+                            model = task.thumbnailUrl,
+                            contentDescription = task.title,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                        if (isDone) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(Color.Black.copy(alpha = 0.22f)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(28.dp)
+                                        .clip(CircleShape)
+                                        .background(Color.Black.copy(alpha = 0.65f)),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        Icons.Rounded.PlayArrow,
+                                        contentDescription = null,
+                                        tint = Color.White,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                        } else if (isActive) {
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.BottomEnd)
+                                    .padding(4.dp)
+                                    .clip(RoundedCornerShape(5.dp))
+                                    .background(Color.Black.copy(alpha = 0.78f))
+                                    .padding(horizontal = 5.dp, vertical = 1.dp)
+                            ) {
+                                Text("$pct%", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    } else {
+                        val (icon, tint) = when (task.mediaKind) {
+                            MediaKind.APP -> Icons.Rounded.Android to Color(0xFF34D399)
+                            MediaKind.AUDIO -> Icons.Rounded.Audiotrack to Color(0xFFF472B6)
+                            MediaKind.VIDEO -> Icons.Rounded.Movie to Color(0xFFA78BFA)
+                            MediaKind.ARCHIVE -> Icons.Rounded.FolderZip to Color(0xFFFBBF24)
+                            MediaKind.DOCUMENT -> Icons.Rounded.Description to Color(0xFF38BDF8)
+                            MediaKind.IMAGE -> Icons.Rounded.Image to Color(0xFFFB7185)
+                            MediaKind.FILE -> Icons.AutoMirrored.Rounded.InsertDriveFile to SdmAccent
+                        }
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(tint.copy(alpha = 0.16f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(28.dp))
+                        }
                     }
                 }
-                Spacer(Modifier.width(14.dp))
+                Spacer(Modifier.width(12.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = task.title,
                         color = SdmText,
                         fontSize = 14.sp,
                         fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
+                        lineHeight = 18.sp,
+                        maxLines = 3,
                         overflow = TextOverflow.Ellipsis
                     )
-                    Spacer(Modifier.height(4.dp))
-                    val pct = (task.progress * 100).toInt()
+                    Spacer(Modifier.height(5.dp))
+                    val isDarkCard = SdmIsDark
+                    val activeBlue = if (isDarkCard) Color(0xFF60A5FA) else SdmAccent
+                    val statusColor = when (task.status) {
+                        DownloadStatus.FAILED -> SdmError
+                        DownloadStatus.COMPLETED -> SdmSuccess
+                        DownloadStatus.PAUSED -> SdmWarn
+                        DownloadStatus.RESUMING, DownloadStatus.DOWNLOADING, DownloadStatus.MERGING -> activeBlue
+                        else -> SdmDim
+                    }
                     val subtitle = when (task.status) {
                         DownloadStatus.QUEUED -> "${task.qualityLabel} · Queued"
-                        DownloadStatus.RESUMING -> "${task.qualityLabel} · Resuming download… ($pct%)"
-                        DownloadStatus.DOWNLOADING -> listOf(task.qualityLabel, "$pct%", task.speedText, task.etaText)
+                        DownloadStatus.RESUMING -> "${task.qualityLabel} · Resuming… ($pct%)"
+                        DownloadStatus.DOWNLOADING -> listOf(task.qualityLabel, task.speedText, task.etaText)
                             .filter { it.isNotBlank() }
                             .joinToString(" · ")
                         DownloadStatus.MERGING -> "${task.qualityLabel} · Merging…"
@@ -1399,51 +1674,89 @@ private fun DownloadTaskCard(
                         DownloadStatus.FAILED -> task.error ?: "Download failed"
                         DownloadStatus.CANCELLED -> "${task.qualityLabel} · Cancelled"
                     }
-                    Text(
-                        text = subtitle,
-                        color = when (task.status) {
-                            DownloadStatus.FAILED -> SdmError
-                            DownloadStatus.COMPLETED -> SdmSuccess
-                            DownloadStatus.PAUSED -> SdmWarn
-                            DownloadStatus.RESUMING -> SdmAccent
-                            else -> SdmDim
-                        },
-                        fontSize = 12.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(6.dp)
+                                .clip(CircleShape)
+                                .background(statusColor)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = subtitle,
+                            color = statusColor,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            lineHeight = 15.sp,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
                 }
             }
 
             if (isActive || isPaused) {
                 Spacer(Modifier.height(10.dp))
-                LinearProgressIndicator(
-                    progress = { task.progress.coerceIn(0f, 1f) },
-                    color = if (isPaused) SdmWarn else SdmAccent,
-                    trackColor = SdmSurfaceAlt,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(5.dp)
-                        .clip(RoundedCornerShape(3.dp))
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    LinearProgressIndicator(
+                        progress = { task.progress.coerceIn(0f, 1f) },
+                        color = if (isPaused) SdmWarn else SdmAccent,
+                        trackColor = SdmSurfaceAlt,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(6.dp)
+                            .clip(RoundedCornerShape(4.dp))
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = "$pct%",
+                        color = if (isPaused) SdmWarn else SdmText,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
             }
 
-            Spacer(Modifier.height(12.dp))
+            Spacer(Modifier.height(11.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(SdmSurfaceAlt)
-                        .padding(horizontal = 10.dp, vertical = 4.dp)
-                ) {
-                    Text(task.extractor, color = SdmDim, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                Box(modifier = Modifier.weight(1f)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(srcTint.copy(alpha = 0.14f))
+                            .padding(horizontal = 9.dp, vertical = 4.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(6.dp)
+                                .clip(CircleShape)
+                                .background(srcTint)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = task.extractor,
+                            color = SdmText.copy(alpha = 0.9f),
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
-                Spacer(Modifier.weight(1f))
 
+                val pillBlue = if (SdmIsDark) Color(0xFF60A5FA) else SdmAccent
                 when {
                     isActive -> {
                         CompactActionButton(
@@ -1452,35 +1765,39 @@ private fun DownloadTaskCard(
                             tint = SdmDim,
                             onClick = onRename
                         )
-                        CompactActionButton(
+                        ActionPillButton(
+                            label = "Pause",
                             icon = Icons.Rounded.Pause,
-                            contentDesc = "Pause",
-                            tint = SdmAccent,
+                            containerColor = SdmAccent.copy(alpha = 0.16f),
+                            contentColor = pillBlue,
                             onClick = onPause
                         )
                     }
                     isPaused -> {
-                        CompactActionButton(
+                        ActionPillButton(
+                            label = "Resume",
                             icon = Icons.Rounded.PlayArrow,
-                            contentDesc = "Resume",
-                            tint = SdmSuccess,
+                            containerColor = SdmSuccess.copy(alpha = 0.16f),
+                            contentColor = SdmSuccess,
                             onClick = onResume
                         )
                     }
                     isFailed -> {
-                        CompactActionButton(
+                        ActionPillButton(
+                            label = "Retry",
                             icon = Icons.Rounded.Refresh,
-                            contentDesc = "Retry",
-                            tint = SdmAccent,
+                            containerColor = SdmAccent.copy(alpha = 0.16f),
+                            contentColor = pillBlue,
                             onClick = onResume
                         )
                     }
                     isDone -> {
                         if (!task.outputUri.isNullOrBlank()) {
-                            CompactActionButton(
+                            ActionPillButton(
+                                label = "Play",
                                 icon = Icons.Rounded.PlayArrow,
-                                contentDesc = "Play",
-                                tint = SdmAccent,
+                                containerColor = SdmAccent.copy(alpha = 0.16f),
+                                contentColor = pillBlue,
                                 onClick = onOpen
                             )
                         }
@@ -1550,6 +1867,28 @@ private fun DownloadTaskCard(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun ActionPillButton(
+    label: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    containerColor: Color,
+    contentColor: Color,
+    onClick: () -> Unit
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .clip(RoundedCornerShape(18.dp))
+            .background(containerColor)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 6.dp)
+    ) {
+        Icon(icon, contentDescription = label, tint = contentColor, modifier = Modifier.size(16.dp))
+        Spacer(Modifier.width(4.dp))
+        Text(label, color = contentColor, fontSize = 12.sp, fontWeight = FontWeight.Bold)
     }
 }
 

@@ -12,11 +12,16 @@ android {
         applicationId = "com.sdm.mobile"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "1.1.0"
+        versionCode = 3
+        versionName = "1.2.0"
+    }
 
-        ndk {
-            abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
+    splits {
+        abi {
+            isEnable = true
+            reset()
+            include("arm64-v8a", "armeabi-v7a")
+            isUniversalApk = false
         }
     }
 
@@ -24,6 +29,7 @@ android {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
+            signingConfig = signingConfigs.getByName("debug")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -46,8 +52,15 @@ android {
 
     packaging {
         jniLibs {
-            // Required by youtubedl-android so embedded python/ffmpeg/aria2c binaries are executable.
+            // Required by youtubedl-android so embedded python/aria2c/qjs binaries are executable.
             useLegacyPackaging = true
+        }
+        resources {
+            excludes += listOf(
+                "/META-INF/{AL2.0,LGPL2.1}",
+                "META-INF/*.version",
+                "DebugProbesKt.bin"
+            )
         }
     }
 }
@@ -71,9 +84,10 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("io.coil-kt:coil-compose:2.7.0")
 
-    // Core video extraction + muxing + 16-connection fast downloader (same stack as SDM desktop)
+    // Core video extraction + 16-32 connection fast downloader (native Android MediaMuxer replaces 34MB FFmpeg)
     val youtubedlVersion = "0.18.1"
     implementation("io.github.junkfood02.youtubedl-android:library:$youtubedlVersion")
-    implementation("io.github.junkfood02.youtubedl-android:ffmpeg:$youtubedlVersion")
     implementation("io.github.junkfood02.youtubedl-android:aria2c:$youtubedlVersion")
+
+    testImplementation("junit:junit:4.13.2")
 }

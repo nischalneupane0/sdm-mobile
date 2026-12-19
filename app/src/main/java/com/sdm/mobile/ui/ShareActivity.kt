@@ -66,9 +66,18 @@ class ShareActivity : ComponentActivity() {
                 }
 
                 LaunchedEffect(url, retryNonce, forcePlaylist) {
+                    val cached = if (retryNonce == 0) {
+                        VideoExtractor.getCached(url, forcePlaylist = forcePlaylist)
+                    } else null
+                    if (cached != null) {
+                        info = cached
+                        error = null
+                        loading = false
+                        return@LaunchedEffect
+                    }
                     loading = true
                     error = null
-                    VideoExtractor.inspect(url, forcePlaylist = forcePlaylist)
+                    VideoExtractor.inspect(url, forcePlaylist = forcePlaylist, bypassCache = retryNonce > 0)
                         .onSuccess {
                             info = it
                             loading = false
@@ -106,7 +115,7 @@ class ShareActivity : ComponentActivity() {
                                 loginLauncher.launch(CookieLoginActivity.createIntent(this@ShareActivity, url))
                             },
                             onOpenBrowser = {
-                                startActivity(WebSnifferActivity.createIntent(this@ShareActivity, url))
+                                startActivity(MainActivity.createOpenBrowserIntent(this@ShareActivity, url))
                                 finish()
                             },
                             onLoadPlaylist = { forcePlaylist = true },
@@ -145,7 +154,7 @@ class ShareActivity : ComponentActivity() {
                                     video.directFileName
                                 }
                                 val task = DownloadTask(
-                                    url = quality.directUrl ?: video.url,
+                                    url = if (quality.isDirectFile) (quality.directUrl ?: video.url) else video.url,
                                     title = chosenName,
                                     extractor = video.extractor,
                                     thumbnailUrl = video.thumbnailUrl,
@@ -154,8 +163,10 @@ class ShareActivity : ComponentActivity() {
                                     isAudioOnly = quality.isAudioOnly,
                                     isDirectFile = quality.isDirectFile,
                                     directFileName = resolvedDirectName,
+                                    directVideoUrl = if (!quality.isDirectFile) quality.directUrl else null,
+                                    directAudioUrl = if (!quality.isDirectFile) quality.audioUrl else null,
                                     customFileName = chosenName,
-                                    mimeType = video.mimeType,
+                                    mimeType = if (quality.isAudioOnly) "audio/mp4" else video.mimeType,
                                     refererUrl = video.refererUrl,
                                     mediaKind = video.mediaKind,
                                     clipStartSec = clipRange?.startSec,
@@ -200,6 +211,9 @@ class ShareActivity : ComponentActivity() {
                         clip.getItemAt(i)?.text?.toString()?.let(::add)
                     }
                 }
+            }
+            if (intent.action == Intent.ACTION_PROCESS_TEXT) {
+                intent.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT)?.toString()?.let(::add)
             }
             intent.dataString?.let(::add)
         }

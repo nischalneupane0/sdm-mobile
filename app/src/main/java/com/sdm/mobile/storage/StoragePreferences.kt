@@ -30,10 +30,14 @@ object StoragePreferences {
     private const val KEY_CONNECTIONS = "download_connections"
     private const val KEY_PLAYER_PKG = "default_player_pkg"
     private const val KEY_PLAYER_LABEL = "default_player_label"
+    private const val KEY_THEME_MODE = "app_theme_mode"
     const val DEFAULT_LABEL = "Downloads/SDM"
     const val DEFAULT_CONNECTIONS = 32
     const val PLAYER_SYSTEM_DEFAULT = ""
     const val PLAYER_ALWAYS_ASK = "__ASK__"
+    const val THEME_SYSTEM = "system"
+    const val THEME_LIGHT = "light"
+    const val THEME_DARK = "dark"
 
     private val _folderLabel = MutableStateFlow(DEFAULT_LABEL)
     val folderLabel: StateFlow<String> = _folderLabel
@@ -50,6 +54,9 @@ object StoragePreferences {
     private val _defaultPlayerLabel = MutableStateFlow("System Default")
     val defaultPlayerLabel: StateFlow<String> = _defaultPlayerLabel
 
+    private val _themeMode = MutableStateFlow(THEME_SYSTEM)
+    val themeMode: StateFlow<String> = _themeMode
+
     fun init(context: Context) {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val savedUri = prefs.getString(KEY_TREE_URI, null)
@@ -57,6 +64,7 @@ object StoragePreferences {
         _connections.value = prefs.getInt(KEY_CONNECTIONS, DEFAULT_CONNECTIONS).coerceIn(4, 32)
         _defaultPlayerPackage.value = prefs.getString(KEY_PLAYER_PKG, PLAYER_SYSTEM_DEFAULT) ?: PLAYER_SYSTEM_DEFAULT
         _defaultPlayerLabel.value = prefs.getString(KEY_PLAYER_LABEL, "System Default") ?: "System Default"
+        _themeMode.value = prefs.getString(KEY_THEME_MODE, THEME_SYSTEM) ?: THEME_SYSTEM
         if (!savedUri.isNullOrBlank()) {
             _folderLabel.value = savedLabel ?: formatTreeUriLabel(Uri.parse(savedUri))
             _hasCustomFolder.value = true
@@ -64,6 +72,19 @@ object StoragePreferences {
             _folderLabel.value = DEFAULT_LABEL
             _hasCustomFolder.value = false
         }
+    }
+
+    fun setThemeMode(context: Context, mode: String) {
+        val normalized = when (mode) {
+            THEME_LIGHT -> THEME_LIGHT
+            THEME_DARK -> THEME_DARK
+            else -> THEME_SYSTEM
+        }
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_THEME_MODE, normalized)
+            .apply()
+        _themeMode.value = normalized
     }
 
     fun setDefaultPlayer(context: Context, packageName: String, label: String) {
@@ -137,7 +158,7 @@ object StoragePreferences {
                 val doc = dir.createFile(mime, targetName)
                     ?: error("Could not create file in selected storage folder")
                 context.contentResolver.openOutputStream(doc.uri)?.use { out ->
-                    source.inputStream().use { it.copyTo(out) }
+                    source.inputStream().use { it.copyTo(out, bufferSize = 1024 * 1024) }
                 } ?: error("Could not open output stream for selected storage folder")
                 return SavedFileResult("${_folderLabel.value}/$targetName", doc.uri.toString())
             }
@@ -209,7 +230,7 @@ object StoragePreferences {
             val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
                 ?: error("Could not create MediaStore entry")
             resolver.openOutputStream(uri)?.use { out ->
-                source.inputStream().use { it.copyTo(out) }
+                source.inputStream().use { it.copyTo(out, bufferSize = 1024 * 1024) }
             }
             values.clear()
             values.put(MediaStore.Downloads.IS_PENDING, 0)
