@@ -31,7 +31,8 @@ object NativeMediaMuxer {
         audioFile: File?,
         outputFile: File,
         clipStartSec: Long? = null,
-        clipEndSec: Long? = null
+        clipEndSec: Long? = null,
+        allowPartial: Boolean = false
     ): File {
         val videoExtractor = MediaExtractor()
         val audioExtractor = if (audioFile != null && audioFile.exists() && audioFile.length() > 0L) {
@@ -58,10 +59,15 @@ object NativeMediaMuxer {
             val videoMime = if (videoTrackIdx >= 0) {
                 videoExtractor.getTrackFormat(videoTrackIdx).getString(MediaFormat.KEY_MIME).orEmpty().lowercase()
             } else ""
-            val audioMime = when {
-                audioTrackIdx >= 0 -> audioExtractor!!.getTrackFormat(audioTrackIdx).getString(MediaFormat.KEY_MIME).orEmpty().lowercase()
-                embeddedAudioIdx >= 0 -> videoExtractor.getTrackFormat(embeddedAudioIdx).getString(MediaFormat.KEY_MIME).orEmpty().lowercase()
-                else -> ""
+            val audioFmt = when {
+                audioTrackIdx >= 0 -> audioExtractor!!.getTrackFormat(audioTrackIdx)
+                embeddedAudioIdx >= 0 -> videoExtractor.getTrackFormat(embeddedAudioIdx)
+                else -> null
+            }
+            val audioMime = audioFmt?.getString(MediaFormat.KEY_MIME).orEmpty().lowercase()
+            if (audioFmt != null) {
+                val csd0 = audioFmt.getByteBuffer("csd-0")
+                Log.i(TAG, "Audio track: mime=$audioMime file=${audioFile?.length() ?: 0}B csd0=${csd0?.remaining() ?: -1}B")
             }
 
             val needsWebm = isWebmOnly(videoMime, audioMime)
@@ -82,6 +88,9 @@ object NativeMediaMuxer {
             try {
                 val outVideoTrack = if (videoTrackIdx >= 0) {
                     val fmt = videoExtractor.getTrackFormat(videoTrackIdx)
+                    if (videoMime.contains("av01") && fmt.getByteBuffer("csd-0") == null) {
+                        error("AV1 track missing csd-0 config for MediaMuxer")
+                    }
                     if (fmt.containsKey(MediaFormat.KEY_ROTATION)) {
                         runCatching { muxer.setOrientationHint(fmt.getInteger(MediaFormat.KEY_ROTATION)) }
                     }
@@ -99,66 +108,100 @@ object NativeMediaMuxer {
 
                 val startUs = clipStartSec?.let { it * 1_000_000L }
                 val endUs = clipEndSec?.let { it * 1_000_000L }
-                val buffer = ByteBuffer.allocateDirect(BUFFER_SIZE)
+                val isTrimming = startUs != null || endUs != null
+                val maxSampleBuf = maxOf(
+                    BUFFER_SIZE,
+                    if (videoTrackIdx >= 0) videoExtractor.getTrackFormat(videoTrackIdx).run {
+                        if (containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) getInteger(MediaFormat.KEY_MAX_INPUT_SIZE) else 0
+                    } else 0
+                )
+                val buffer = ByteBuffer.allocateDirect(maxSampleBuf)
                 val info = MediaCodec.BufferInfo()
 
-                var basePtsUs = 0L
-
-                if (videoTrackIdx >= 0 && outVideoTrack >= 0) {
+                if (videoTrackIdx >= 0 && outVideoTrack >= 0 && audioTrackIdx >= 0 && outAudioTrack >= 0 && audioExtractor != null) {
+                    // Interleave video & audio by timestamp so Android's MPEG4Writer never stalls on track drift
                     videoExtractor.selectTrack(videoTrackIdx)
+                    audioExtractor.selectTrack(audioTrackIdx)
                     if (startUs != null && startUs > 0L) {
                         videoExtractor.seekTo(startUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+                        val vStart = videoExtractor.sampleTime.coerceAtLeast(0L)
+                        audioExtractor.seekTo(vStart, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
                     }
-                    basePtsUs = copyTrack(
-                        extractor = videoExtractor,
+                    val basePtsUs = if (isTrimming) videoExtractor.sampleTime.coerceAtLeast(0L) else 0L
+                    interleaveTracks(
+                        videoExtractor = videoExtractor,
+                        audioExtractor = audioExtractor,
                         muxer = muxer,
-                        muxerTrackIndex = outVideoTrack,
+                        outVideoTrack = outVideoTrack,
+                        outAudioTrack = outAudioTrack,
                         buffer = buffer,
                         info = info,
-                        startUs = startUs,
+                        basePtsUs = basePtsUs,
                         endUs = endUs,
-                        overrideBasePtsUs = null
+                        allowPartial = allowPartial
                     )
                     videoExtractor.unselectTrack(videoTrackIdx)
-                }
-
-                if (audioTrackIdx >= 0 && outAudioTrack >= 0 && audioExtractor != null) {
-                    audioExtractor.selectTrack(audioTrackIdx)
-                    val audioSeekUs = if (startUs != null && startUs > 0L) basePtsUs else null
-                    if (audioSeekUs != null && audioSeekUs > 0L) {
-                        audioExtractor.seekTo(audioSeekUs, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
-                    }
-                    copyTrack(
-                        extractor = audioExtractor,
-                        muxer = muxer,
-                        muxerTrackIndex = outAudioTrack,
-                        buffer = buffer,
-                        info = info,
-                        startUs = audioSeekUs,
-                        endUs = endUs,
-                        overrideBasePtsUs = if (videoTrackIdx >= 0) basePtsUs else null
-                    )
                     audioExtractor.unselectTrack(audioTrackIdx)
-                } else if (embeddedAudioIdx >= 0 && outAudioTrack >= 0) {
-                    videoExtractor.selectTrack(embeddedAudioIdx)
-                    val audioSeekUs = if (startUs != null && startUs > 0L) basePtsUs else null
-                    if (audioSeekUs != null && audioSeekUs > 0L) {
-                        videoExtractor.seekTo(audioSeekUs, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+                } else {
+                    var basePtsUs = 0L
+                    if (videoTrackIdx >= 0 && outVideoTrack >= 0) {
+                        videoExtractor.selectTrack(videoTrackIdx)
+                        if (startUs != null && startUs > 0L) {
+                            videoExtractor.seekTo(startUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+                        }
+                        basePtsUs = copyTrack(
+                            extractor = videoExtractor,
+                            muxer = muxer,
+                            muxerTrackIndex = outVideoTrack,
+                            buffer = buffer,
+                            info = info,
+                            startUs = startUs,
+                            endUs = endUs,
+                            overrideBasePtsUs = if (isTrimming) null else 0L
+                        )
+                        videoExtractor.unselectTrack(videoTrackIdx)
                     }
-                    copyTrack(
-                        extractor = videoExtractor,
-                        muxer = muxer,
-                        muxerTrackIndex = outAudioTrack,
-                        buffer = buffer,
-                        info = info,
-                        startUs = audioSeekUs,
-                        endUs = endUs,
-                        overrideBasePtsUs = if (videoTrackIdx >= 0) basePtsUs else null
-                    )
-                    videoExtractor.unselectTrack(embeddedAudioIdx)
+                    if (audioTrackIdx >= 0 && outAudioTrack >= 0 && audioExtractor != null) {
+                        audioExtractor.selectTrack(audioTrackIdx)
+                        val audioSeekUs = if (startUs != null && startUs > 0L) basePtsUs else null
+                        if (audioSeekUs != null && audioSeekUs > 0L) {
+                            audioExtractor.seekTo(audioSeekUs, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+                        }
+                        copyTrack(
+                            extractor = audioExtractor,
+                            muxer = muxer,
+                            muxerTrackIndex = outAudioTrack,
+                            buffer = buffer,
+                            info = info,
+                            startUs = audioSeekUs,
+                            endUs = endUs,
+                            overrideBasePtsUs = if (isTrimming && videoTrackIdx >= 0) basePtsUs else if (isTrimming) null else 0L
+                        )
+                        audioExtractor.unselectTrack(audioTrackIdx)
+                    } else if (embeddedAudioIdx >= 0 && outAudioTrack >= 0) {
+                        videoExtractor.selectTrack(embeddedAudioIdx)
+                        val audioSeekUs = if (startUs != null && startUs > 0L) basePtsUs else null
+                        if (audioSeekUs != null && audioSeekUs > 0L) {
+                            videoExtractor.seekTo(audioSeekUs, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+                        }
+                        copyTrack(
+                            extractor = videoExtractor,
+                            muxer = muxer,
+                            muxerTrackIndex = outAudioTrack,
+                            buffer = buffer,
+                            info = info,
+                            startUs = audioSeekUs,
+                            endUs = endUs,
+                            overrideBasePtsUs = if (isTrimming && videoTrackIdx >= 0) basePtsUs else if (isTrimming) null else 0L
+                        )
+                        videoExtractor.unselectTrack(embeddedAudioIdx)
+                    }
                 }
 
                 muxer.stop()
+                if (!finalOutput.exists() || finalOutput.length() < 1024L) {
+                    error("Muxed output file is empty or unreadable")
+                }
                 return finalOutput
             } finally {
                 runCatching {
@@ -190,6 +233,103 @@ object NativeMediaMuxer {
         clipEndSec = clipEndSec
     )
 
+    private fun interleaveTracks(
+        videoExtractor: MediaExtractor,
+        audioExtractor: MediaExtractor,
+        muxer: MediaMuxer,
+        outVideoTrack: Int,
+        outAudioTrack: Int,
+        buffer: ByteBuffer,
+        info: MediaCodec.BufferInfo,
+        basePtsUs: Long,
+        endUs: Long?,
+        allowPartial: Boolean = false
+    ) {
+        var videoDone = false
+        var audioDone = false
+        var videoSamples = 0
+        var audioSamples = 0
+        var lastAudioPts = -1L
+
+        while (!videoDone || !audioDone) {
+            val vPts = if (!videoDone) videoExtractor.sampleTime else Long.MAX_VALUE
+            val aPts = if (!audioDone) audioExtractor.sampleTime else Long.MAX_VALUE
+
+            val vValid = !videoDone && vPts >= 0L && (endUs == null || vPts <= endUs)
+            val aValid = !audioDone && aPts >= 0L && (endUs == null || aPts <= endUs)
+
+            if (!videoDone && !vValid) {
+                videoDone = true
+                continue
+            }
+            if (!audioDone && !aValid) {
+                // On some fragmented MP4 audio streams (e.g. Facebook HE-AAC), sampleTime can briefly
+                // report < 0 before the first valid sample; check readSampleData once before giving up.
+                buffer.clear()
+                val probeSize = audioExtractor.readSampleData(buffer, 0)
+                if (probeSize < 0) {
+                    audioDone = true
+                    continue
+                }
+                if (endUs != null && aPts > endUs) {
+                    audioDone = true
+                    continue
+                }
+                if (!audioExtractor.advance()) {
+                    audioDone = true
+                }
+                continue
+            }
+            if (videoDone && audioDone) break
+
+            val writeVideo = !videoDone && (audioDone || vPts <= aPts)
+            val ext = if (writeVideo) videoExtractor else audioExtractor
+            val trackIdx = if (writeVideo) outVideoTrack else outAudioTrack
+            val pts = if (writeVideo) vPts else aPts
+
+            buffer.clear()
+            val sampleSize = runCatching { ext.readSampleData(buffer, 0) }.getOrDefault(-1)
+            if (sampleSize < 0) {
+                if (writeVideo) videoDone = true else audioDone = true
+                continue
+            }
+            if (sampleSize > 0 && pts >= basePtsUs) {
+                info.offset = 0
+                info.size = sampleSize
+                info.presentationTimeUs = (pts - basePtsUs).coerceAtLeast(0L)
+                info.flags = mapSampleFlags(ext.sampleFlags)
+                buffer.position(0)
+                buffer.limit(sampleSize)
+                try {
+                    muxer.writeSampleData(trackIdx, buffer, info)
+                    if (writeVideo) {
+                        videoSamples++
+                    } else {
+                        audioSamples++
+                        lastAudioPts = info.presentationTimeUs
+                    }
+                } catch (e: Exception) {
+                    if (allowPartial) {
+                        if (writeVideo) videoDone = true else audioDone = true
+                        continue
+                    } else {
+                        throw e
+                    }
+                }
+            }
+            if (!ext.advance()) {
+                if (writeVideo) videoDone = true else audioDone = true
+            }
+        }
+        Log.i(TAG, "interleaveTracks done: videoSamples=$videoSamples audioSamples=$audioSamples lastAudioPtsUs=$lastAudioPts allowPartial=$allowPartial")
+        if (!allowPartial && outAudioTrack >= 0 && audioSamples == 0) {
+            error("Audio track produced 0 samples during muxing")
+        }
+        if (allowPartial && videoSamples == 0 && audioSamples == 0) {
+            error("No playable frames downloaded yet")
+        }
+    }
+
     private fun copyTrack(
         extractor: MediaExtractor,
         muxer: MediaMuxer,
@@ -201,7 +341,6 @@ object NativeMediaMuxer {
         overrideBasePtsUs: Long?
     ): Long {
         var firstPtsUs: Long? = overrideBasePtsUs
-        var lastWrittenPtsUs = -1L
 
         while (true) {
             buffer.clear()
@@ -225,18 +364,13 @@ object NativeMediaMuxer {
                 firstPtsUs = sampleTimeUs
             }
 
+            // Preserve exact B-frame presentation timestamps (do NOT clamp non-monotonic PTS,
+            // as H.264/H.265/VP9 B-frames intentionally have out-of-order PTS in decode order).
             val adjustedPts = (sampleTimeUs - firstPtsUs).coerceAtLeast(0L)
-            // Guard against non-monotonic DTS/PTS in malformed streams
-            val safePts = if (lastWrittenPtsUs >= 0L && adjustedPts < lastWrittenPtsUs) {
-                lastWrittenPtsUs
-            } else {
-                adjustedPts
-            }
-            lastWrittenPtsUs = safePts
 
             info.offset = 0
             info.size = sampleSize
-            info.presentationTimeUs = safePts
+            info.presentationTimeUs = adjustedPts
             info.flags = mapSampleFlags(extractor.sampleFlags)
 
             buffer.position(0)
@@ -270,14 +404,33 @@ object NativeMediaMuxer {
         return -1
     }
 
-    private fun isWebmOnly(videoMime: String, audioMime: String): Boolean {
-        val isOpusOrVorbis = audioMime.contains("opus") || audioMime.contains("vorbis")
-        val isVp8 = videoMime.contains("vp8")
-        val isVp9OnOldApi = videoMime.contains("vp9") && Build.VERSION.SDK_INT < Build.VERSION_CODES.Q
-        if (isOpusOrVorbis && (videoMime.isBlank() || videoMime.contains("vp8") || videoMime.contains("vp9"))) {
-            return true
+    /**
+     * Checks the actual video track MIME inside a media file (since sites like Facebook can wrap VP9 in .mp4).
+     */
+    fun isWebmTrackFile(file: File): Boolean {
+        if (file.extension.equals("webm", ignoreCase = true)) return true
+        val ex = MediaExtractor()
+        return try {
+            ex.setDataSource(file.absolutePath)
+            val vIdx = findTrack(ex, "video/")
+            if (vIdx >= 0) {
+                val mime = ex.getTrackFormat(vIdx).getString(MediaFormat.KEY_MIME).orEmpty().lowercase()
+                mime.contains("vp9") || mime.contains("vp8")
+            } else false
+        } catch (_: Exception) {
+            false
+        } finally {
+            runCatching { ex.release() }
         }
-        if (isVp8 || isVp9OnOldApi) {
+    }
+
+    private fun isWebmOnly(videoMime: String, audioMime: String): Boolean {
+        val isWebmVideo = videoMime.contains("vp9") || videoMime.contains("vp8")
+        val isWebmAudio = audioMime.contains("opus") || audioMime.contains("vorbis")
+        val isAacAudio = audioMime.contains("mp4a") || audioMime.contains("aac")
+        // WebM container does NOT support AAC audio; Android 10+ MediaMuxer supports VP9 + AAC in MP4.
+        if (isWebmAudio || (isWebmVideo && !isAacAudio)) {
+            Log.d(TAG, "Muxing video=$videoMime audio=$audioMime into WebM")
             return true
         }
         Log.d(TAG, "Muxing video=$videoMime audio=$audioMime into MP4")

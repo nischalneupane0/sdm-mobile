@@ -161,12 +161,25 @@ object VideoExtractor {
     ): Result<VideoInfo> =
         withContext(Dispatchers.IO) {
             runCatching {
-                val targetUrl = if (isTikTokUrl(url)) resolveTikTokUrl(url) else url
+                val targetUrl = when {
+                    isTikTokUrl(url) -> resolveTikTokUrl(url)
+                    isFacebookShareUrl(url) -> resolveRedirectUrl(url)
+                    else -> url
+                }
                 val effectiveCookies = cookiesPath ?: CookieStore.cookiesPathForUrl(targetUrl)
 
                 if (forcePlaylist || isDedicatedPlaylistUrl(targetUrl)) {
                     SdmApp.engineReady.first { it }
                     return@runCatching inspectPlaylist(targetUrl, effectiveCookies)
+                }
+
+                // Ultra-fast pure-Kotlin YouTube InnerTube path (~200-400ms, zero Python startup).
+                // Automatically falls back to yt-dlp for age-restricted/private/live videos.
+                if (isYouTubeUrl(targetUrl)) {
+                    val fastYt = YouTubeFastExtractor.inspect(targetUrl)
+                    if (fastYt != null) {
+                        return@runCatching fastYt
+                    }
                 }
 
                 // Skip HTTP HEAD direct-file probe on known social/video platforms to save 0.5-1.5s
@@ -288,15 +301,50 @@ object VideoExtractor {
                 ex == "m4a" || ac.startsWith("mp4a") || ac.contains("aac")
             }
             .maxByOrNull { it.abr }
+        val bestOpusAudioFmt = audioFormats
+            .filter {
+                val ac = it.acodec?.lowercase().orEmpty()
+                val ex = it.ext?.lowercase().orEmpty()
+                ex == "webm" || ac.contains("opus") || ac.contains("vorbis")
+            }
+            .maxByOrNull { it.abr }
         val bestAudioFmt = bestAacAudioFmt ?: audioFormats.maxByOrNull { it.abr }
         val bestAudioDirectUrl = bestAudioFmt?.url?.takeIf { isDirectHttpStream(it) }
+        val bestOpusDirectUrl = bestOpusAudioFmt?.url?.takeIf { isDirectHttpStream(it) }
 
         val chosenByRes = linkedMapOf<Int, com.yausername.youtubedl_android.mapper.VideoFormat>()
+        val hasAnyOpusAudio = bestOpusAudioFmt != null
+        val hasH264OrProgressive = formats.any { f ->
+            val vc = f.vcodec?.lowercase().orEmpty()
+            val hasAudio = f.acodec != null && f.acodec != "none"
+            val isVp = vc.startsWith("vp9") || vc.startsWith("vp09") || vc.startsWith("vp8")
+            val isAv1 = vc.startsWith("av01")
+            f.vcodec != "none" && (!isAv1 && (!isVp || hasAudio)) && effectiveResolution(f) > 0
+        }
+        val hasNonAv1Video = formats.any { f ->
+            val vc = f.vcodec?.lowercase().orEmpty()
+            f.vcodec != "none" && !vc.startsWith("av01") && effectiveResolution(f) > 0
+        }
         val videoFormats = formats
             .filter { f ->
                 val isAudioOnly = f.vcodec == "none"
                 val isStoryboard = f.ext == "mhtml" || f.formatNote?.contains("storyboard", ignoreCase = true) == true
-                !isAudioOnly && !isStoryboard && (f.height > 0 || f.width > 0 || f.formatNote?.contains("hd", ignoreCase = true) == true)
+                if (isAudioOnly || isStoryboard) return@filter false
+                val hasValidDim = f.height > 0 || f.width > 0 ||
+                    f.formatNote?.contains("hd", ignoreCase = true) == true ||
+                    f.formatNote?.contains("sd", ignoreCase = true) == true ||
+                    f.formatId.equals("hd", ignoreCase = true) ||
+                    f.formatId.equals("sd", ignoreCase = true)
+                if (!hasValidDim) return@filter false
+                val vc = f.vcodec?.lowercase().orEmpty()
+                val hasAudio = f.acodec != null && f.acodec != "none"
+                // Android's MediaMuxer cannot mux video-only AV1 reliably (missing av1C / csd-0).
+                // Skip video-only AV1 whenever H.264/H.265/VP9/progressive formats exist.
+                if (vc.startsWith("av01") && !hasAudio && hasNonAv1Video) return@filter false
+                // Only skip VP9+AAC-only if H.264/H.265/progressive formats exist; never drop all videos
+                val isVp = vc.startsWith("vp9") || vc.startsWith("vp09") || vc.startsWith("vp8")
+                if (isVp && !hasAudio && !hasAnyOpusAudio && hasH264OrProgressive) return@filter false
+                true
             }
             .sortedWith(
                 compareByDescending<com.yausername.youtubedl_android.mapper.VideoFormat> { effectiveResolution(it) }
@@ -356,8 +404,13 @@ object VideoExtractor {
                 "${f.formatId}+bestaudio[ext=m4a]/${f.formatId}+bestaudio/bv*+ba/b"
             }
 
+            val vcLower = f.vcodec?.lowercase().orEmpty()
+            val isWebmVideo = vcLower.startsWith("vp9") || vcLower.startsWith("vp09") || vcLower.startsWith("vp8")
             val directVidUrl = f.url?.takeIf { isDirectHttpStream(it) }
-            val pairedAudioUrl = if (!hasAudio && directVidUrl != null) bestAudioDirectUrl else null
+            val pairedAudioUrl = if (!hasAudio && directVidUrl != null) {
+                if (isWebmVideo && bestOpusDirectUrl != null) bestOpusDirectUrl else bestAudioDirectUrl
+            } else null
+            val containerExt = if (isWebmVideo && !hasAudio) "webm" else "mp4"
 
             val tier = when {
                 res >= 2160 -> "4K"
@@ -374,18 +427,21 @@ object VideoExtractor {
                 id = "${res}p",
                 formatSelector = selector,
                 label = "${res}p$fpsPart ($tier)",
-                detail = listOf("MP4", codecTag, sizePart)
+                detail = listOf(containerExt.uppercase(), codecTag, sizePart)
                     .filter { it.isNotBlank() }
                     .joinToString(" · "),
                 height = res,
-                ext = "mp4",
+                ext = containerExt,
                 fileSizeBytes = estSize,
                 directUrl = directVidUrl,
                 audioUrl = pairedAudioUrl
             )
         }
 
-        val isAudioOnlySite = byRes.isEmpty() && formats.any { it.acodec != "none" && it.vcodec == "none" }
+        val hasAnyVideoTrack = formats.any { f ->
+            f.vcodec != "none" && f.ext != "mhtml" && (f.height > 0 || f.width > 0)
+        }
+        val isAudioOnlySite = byRes.isEmpty() && !hasAnyVideoTrack && formats.any { it.acodec != "none" && it.vcodec == "none" }
         val qualities = mutableListOf<VideoQuality>()
         if (byRes.isNotEmpty()) {
             qualities += byRes.values.sortedByDescending { it.height }
@@ -949,6 +1005,48 @@ object VideoExtractor {
     fun isTikTokUrl(url: String): Boolean {
         val host = runCatching { Uri.parse(url).host?.lowercase().orEmpty() }.getOrDefault("")
         return host == "tiktok.com" || host.endsWith(".tiktok.com") || host.endsWith(".tiktokv.com")
+    }
+
+    fun isFacebookUrl(url: String): Boolean {
+        val host = runCatching { Uri.parse(url).host?.lowercase().orEmpty() }.getOrDefault("")
+        return host == "facebook.com" || host.endsWith(".facebook.com") || host == "fb.watch" || host == "fb.com" || host.endsWith(".fb.com")
+    }
+
+    fun isFacebookShareUrl(url: String): Boolean {
+        val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return false
+        val host = uri.host?.lowercase().orEmpty()
+        val path = uri.path?.lowercase().orEmpty()
+        return host == "fb.watch" || ((host == "facebook.com" || host.endsWith(".facebook.com")) && path.startsWith("/share/"))
+    }
+
+    private fun resolveRedirectUrl(rawUrl: String): String {
+        var current = rawUrl
+        repeat(5) {
+            var conn: HttpURLConnection? = null
+            try {
+                conn = (URL(current).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "HEAD"
+                    instanceFollowRedirects = false
+                    connectTimeout = 4000
+                    readTimeout = 4000
+                    setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36")
+                }
+                val code = conn.responseCode
+                if (code in 300..399) {
+                    val loc = conn.getHeaderField("Location") ?: return current
+                    val next = resolveUrl(current, loc) ?: return current
+                    if (next.contains("/login", ignoreCase = true)) return current
+                    current = next
+                } else {
+                    return current
+                }
+            } catch (_: Exception) {
+                return current
+            } finally {
+                conn?.disconnect()
+            }
+        }
+        return current
     }
 
     private fun isWatermarkedFormat(f: com.yausername.youtubedl_android.mapper.VideoFormat): Boolean {

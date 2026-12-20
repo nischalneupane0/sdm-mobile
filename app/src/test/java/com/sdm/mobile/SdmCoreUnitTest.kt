@@ -1,6 +1,7 @@
 package com.sdm.mobile
 
 import com.sdm.mobile.extract.VideoExtractor
+import com.sdm.mobile.extract.YouTubeFastExtractor
 import com.sdm.mobile.model.ClipRange
 import com.sdm.mobile.model.DownloadTask
 import com.sdm.mobile.model.formatBytes
@@ -87,5 +88,16 @@ class SdmCoreUnitTest {
         assertEquals("Untitled", VideoExtractor.resolveCleanTitle("HLS / DASH", "index.m3u8", "New tab"))
         assertEquals("My Awesome Video", VideoExtractor.resolveCleanTitle("hls", "My Awesome Video"))
         assertEquals("Documentary Ep 1", VideoExtractor.resolveCleanTitle("Documentary Ep 1", "playlist"))
+    }
+
+    @Test
+    fun youTubeFastExtractor_extractsVideoIdFromAllFormats() {
+        assertEquals("dQw4w9WgXcQ", YouTubeFastExtractor.extractVideoId("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=12s"))
+        assertEquals("dQw4w9WgXcQ", YouTubeFastExtractor.extractVideoId("https://m.youtube.com/watch?v=dQw4w9WgXcQ"))
+        assertEquals("dQw4w9WgXcQ", YouTubeFastExtractor.extractVideoId("https://youtu.be/dQw4w9WgXcQ?si=abc"))
+        assertEquals("jNQXAC9IVRw", YouTubeFastExtractor.extractVideoId("https://www.youtube.com/shorts/jNQXAC9IVRw"))
+        assertEquals("jNQXAC9IVRw", YouTubeFastExtractor.extractVideoId("https://music.youtube.com/watch?v=jNQXAC9IVRw"))
+        assertNull(YouTubeFastExtractor.extractVideoId("https://www.youtube.com/playlist?list=PL123"))
+        assertNull(YouTubeFastExtractor.extractVideoId("https://www.instagram.com/reel/abc123/"))
     }
 }

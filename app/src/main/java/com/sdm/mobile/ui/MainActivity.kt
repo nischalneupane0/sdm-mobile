@@ -133,6 +133,7 @@ import coil.compose.AsyncImage
 import com.sdm.mobile.SdmApp
 import com.sdm.mobile.download.DownloadRepository
 import com.sdm.mobile.download.DownloadService
+import com.sdm.mobile.download.PartialPreviewBuilder
 import com.sdm.mobile.extract.VideoExtractor
 import com.sdm.mobile.model.DownloadStatus
 import com.sdm.mobile.model.DownloadTask
@@ -756,6 +757,24 @@ private fun SdmMainScreen(
                             },
                             onOpen = { openDownloadedFile(context, task, forceChooser = false) },
                             onOpenWith = { openDownloadedFile(context, task, forceChooser = true) },
+                            onPreview = {
+                                val pct = (task.progress * 100).toInt()
+                                Toast.makeText(context, "Preparing preview ($pct%)…", Toast.LENGTH_SHORT).show()
+                                scope.launch {
+                                    val result = withContext(Dispatchers.IO) {
+                                        PartialPreviewBuilder.buildPreviewUri(context, task)
+                                    }
+                                    result.onSuccess { (uri, mime) ->
+                                        openUriWithPlayer(context, uri, mime, task.mediaKind, forceChooser = false)
+                                    }.onFailure { err ->
+                                        Toast.makeText(
+                                            context,
+                                            err.message ?: "Preview not ready yet",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    }
+                                }
+                            },
                             onCopyLink = {
                                 val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                                 cm.setPrimaryClip(ClipData.newPlainText("SDM Link", task.url))
@@ -1540,6 +1559,7 @@ private fun DownloadTaskCard(
     onRename: () -> Unit,
     onOpen: () -> Unit,
     onOpenWith: () -> Unit,
+    onPreview: () -> Unit,
     onCopyLink: () -> Unit,
     onRemove: () -> Unit
 ) {
@@ -1756,9 +1776,21 @@ private fun DownloadTaskCard(
                     }
                 }
 
+                val canPreview = (isActive || isPaused) &&
+                    task.mediaKind == MediaKind.VIDEO &&
+                    !task.isAudioOnly &&
+                    task.progress >= 0.02f
                 val pillBlue = if (SdmIsDark) Color(0xFF60A5FA) else SdmAccent
                 when {
                     isActive -> {
+                        if (canPreview) {
+                            CompactActionButton(
+                                icon = Icons.Rounded.PlayArrow,
+                                contentDesc = "Play downloaded part",
+                                tint = pillBlue,
+                                onClick = onPreview
+                            )
+                        }
                         CompactActionButton(
                             icon = Icons.Rounded.Edit,
                             contentDesc = "Rename",
@@ -1774,6 +1806,14 @@ private fun DownloadTaskCard(
                         )
                     }
                     isPaused -> {
+                        if (canPreview) {
+                            CompactActionButton(
+                                icon = Icons.Rounded.PlayArrow,
+                                contentDesc = "Play downloaded part",
+                                tint = pillBlue,
+                                onClick = onPreview
+                            )
+                        }
                         ActionPillButton(
                             label = "Resume",
                             icon = Icons.Rounded.PlayArrow,
@@ -1823,6 +1863,16 @@ private fun DownloadTaskCard(
                                 onClick = {
                                     menuExpanded = false
                                     onOpenWith()
+                                }
+                            )
+                        }
+                        if (canPreview) {
+                            DropdownMenuItem(
+                                text = { Text("Play downloaded ($pct%)", color = SdmText) },
+                                leadingIcon = { Icon(Icons.Rounded.PlayArrow, null, tint = SdmAccent) },
+                                onClick = {
+                                    menuExpanded = false
+                                    onPreview()
                                 }
                             )
                         }
@@ -1948,13 +1998,23 @@ private fun openDownloadedFile(context: Context, task: DownloadTask, forceChoose
         task.mediaKind == MediaKind.AUDIO -> "audio/*"
         else -> StoragePreferences.guessMimeType(task.outputPath ?: task.title)
     }
+    openUriWithPlayer(context, uri, mime, task.mediaKind, forceChooser)
+}
+
+private fun openUriWithPlayer(
+    context: Context,
+    uri: Uri,
+    mime: String,
+    mediaKind: MediaKind,
+    forceChooser: Boolean
+) {
     val baseIntent = Intent(Intent.ACTION_VIEW).apply {
         setDataAndType(uri, mime)
         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
     }
 
     val preferredPkg = StoragePreferences.defaultPlayerPackage.value
-    if (forceChooser || (task.mediaKind == MediaKind.VIDEO && preferredPkg == StoragePreferences.PLAYER_ALWAYS_ASK)) {
+    if (forceChooser || (mediaKind == MediaKind.VIDEO && preferredPkg == StoragePreferences.PLAYER_ALWAYS_ASK)) {
         runCatching {
             context.startActivity(Intent.createChooser(baseIntent, "Open with"))
         }.onFailure { err ->
@@ -1963,7 +2023,7 @@ private fun openDownloadedFile(context: Context, task: DownloadTask, forceChoose
         return
     }
 
-    if (task.mediaKind == MediaKind.VIDEO && preferredPkg.isNotBlank()) {
+    if (mediaKind == MediaKind.VIDEO && preferredPkg.isNotBlank()) {
         val targeted = Intent(baseIntent).apply { setPackage(preferredPkg) }
         if (runCatching { context.startActivity(targeted) }.isSuccess) return
     }
