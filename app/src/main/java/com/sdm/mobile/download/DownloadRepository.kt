@@ -35,7 +35,7 @@ object DownloadRepository {
 
     fun init(context: Context) {
         appContext = context.applicationContext
-        loadFromDisk()
+        ioScope.launch { loadFromDisk() }
     }
 
     fun add(task: DownloadTask) {
@@ -131,7 +131,14 @@ object DownloadRepository {
                     createdAtMs = o.optLong("createdAtMs", System.currentTimeMillis())
                 )
             }
-            _tasks.value = loaded
+            _tasks.update { current ->
+                if (current.isEmpty()) {
+                    loaded
+                } else {
+                    val existingIds = current.mapTo(HashSet()) { it.id }
+                    current + loaded.filterNot { it.id in existingIds }
+                }
+            }
         }
     }
 

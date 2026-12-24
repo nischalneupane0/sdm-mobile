@@ -12,8 +12,9 @@ android {
         applicationId = "com.sdm.mobile"
         minSdk = 26
         targetSdk = 35
-        versionCode = 4
-        versionName = "1.2.1"
+        versionCode = 5
+        versionName = "1.2.2"
+        resourceConfigurations += listOf("en")
     }
 
     splits {
@@ -90,4 +91,35 @@ dependencies {
     implementation("io.github.junkfood02.youtubedl-android:aria2c:$youtubedlVersion")
 
     testImplementation("junit:junit:4.13.2")
+}
+
+// Automatically strip dead static archives/test modules from libpython.zip.so
+// and recompress embedded runtime zips at Deflate level 9 during release builds.
+tasks.configureEach {
+    if (name == "mergeReleaseNativeLibs") {
+        doLast {
+            val scriptFile = rootProject.file("scripts/slim_python_zip.py")
+            if (!scriptFile.exists()) return@doLast
+            val pythonCmd = listOf("python3", "python").firstOrNull { candidate ->
+                runCatching {
+                    ProcessBuilder(candidate, "--version").start().waitFor() == 0
+                }.getOrDefault(false)
+            }
+            if (pythonCmd == null) {
+                logger.warn("[slim_python_zip] Python not found; skipping native zip optimization.")
+                return@doLast
+            }
+            val dirs = outputs.files.files.filter { it.exists() }.map { it.absolutePath }
+            if (dirs.isEmpty()) return@doLast
+            val proc = ProcessBuilder(listOf(pythonCmd, scriptFile.absolutePath) + dirs)
+                .redirectErrorStream(true)
+                .start()
+            val out = proc.inputStream.bufferedReader().readText()
+            val code = proc.waitFor()
+            logger.lifecycle(out.trim())
+            if (code != 0) {
+                throw GradleException("slim_python_zip.py failed with exit code $code")
+            }
+        }
+    }
 }

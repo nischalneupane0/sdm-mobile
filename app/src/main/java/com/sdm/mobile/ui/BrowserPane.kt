@@ -6,11 +6,16 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Message
+import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
+import android.view.animation.DecelerateInterpolator
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
@@ -23,6 +28,8 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.webkit.WebViewDatabase
 import android.widget.FrameLayout
+import android.widget.ImageView
+import android.widget.ProgressBar
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
@@ -696,7 +703,7 @@ fun SdmBrowserPane(
                                 .height(40.dp)
                                 .clip(RoundedCornerShape(20.dp))
                                 .background(if (isIncog) Color(0xFF322549) else SdmSurfaceAlt)
-                                .padding(horizontal = 12.dp),
+                                .padding(start = 12.dp, end = 4.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Icon(
@@ -738,33 +745,45 @@ fun SdmBrowserPane(
                                         .onFocusChanged { isAddressFocused = it.isFocused }
                                 )
                             }
+                            Spacer(Modifier.width(4.dp))
                             if (isAddressFocused && addressInput.isNotEmpty()) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Close,
-                                    contentDescription = "Clear",
-                                    tint = SdmDim,
-                                    modifier = Modifier
-                                        .size(18.dp)
-                                        .clickable { addressInput = "" }
-                                )
-                            } else if (activeTab.hasPage) {
+                                IconButton(
+                                    onClick = { addressInput = "" },
+                                    modifier = Modifier.size(32.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Close,
+                                        contentDescription = "Clear",
+                                        tint = SdmDim,
+                                        modifier = Modifier.size(17.dp)
+                                    )
+                                }
+                            }
+                            if (activeTab.hasPage) {
                                 val isLoadingPage = activeTab.progress in 1..99
-                                Icon(
-                                    imageVector = if (isLoadingPage) Icons.Rounded.Close else Icons.Rounded.Refresh,
-                                    contentDescription = if (isLoadingPage) "Stop loading" else "Reload",
-                                    tint = SdmDim,
-                                    modifier = Modifier
-                                        .size(18.dp)
-                                        .clickable {
-                                            if (isLoadingPage) {
-                                                activeTab.webView?.stopLoading()
-                                                activeTab.progress = 0
-                                            } else {
-                                                activeTab.loadError = null
-                                                activeTab.webView?.reload()
-                                            }
+                                IconButton(
+                                    onClick = {
+                                        focusManager.clearFocus()
+                                        if (isLoadingPage) {
+                                            activeTab.webView?.stopLoading()
+                                            activeTab.progress = 0
+                                        } else {
+                                            activeTab.loadError = null
+                                            activeTab.progress = 15
+                                            activeTab.webView?.reload()
                                         }
-                                )
+                                    },
+                                    modifier = Modifier.size(32.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = if (isLoadingPage) Icons.Rounded.Close else Icons.Rounded.Refresh,
+                                        contentDescription = if (isLoadingPage) "Stop loading" else "Reload",
+                                        tint = if (isLoadingPage) activeAccent else SdmText.copy(alpha = 0.85f),
+                                        modifier = Modifier.size(19.dp)
+                                    )
+                                }
+                            } else if (!isAddressFocused) {
+                                Spacer(Modifier.width(8.dp))
                             }
                         }
 
@@ -1084,7 +1103,7 @@ fun SdmBrowserPane(
                             AndroidView(
                                 modifier = Modifier.fillMaxSize(),
                                 factory = { ctx ->
-                                    WebView(ctx).apply {
+                                    val wv = WebView(ctx).apply {
                                         tab.webView = this
                                         setBackgroundColor(android.graphics.Color.parseColor("#0E1117"))
                                         settings.javaScriptEnabled = true
@@ -1319,11 +1338,23 @@ fun SdmBrowserPane(
                                         }
                                         loadUrl(tab.currentUrl)
                                     }
+                                    PullToRefreshWebContainer(
+                                        context = ctx,
+                                        webView = wv,
+                                        onRefresh = {
+                                            tab.loadError = null
+                                            tab.progress = 15
+                                            wv.reload()
+                                        }
+                                    )
                                 },
-                                update = { wv ->
+                                update = { container ->
+                                    val wv = container.webView
                                     val isShown = visible && tab.id == activeTab.id && tab.hasFirstPaint &&
                                         tab.loadError == null && fullscreenView == null
-                                    wv.visibility = if (isShown) View.VISIBLE else View.GONE
+                                    container.visibility = if (isShown) View.VISIBLE else View.GONE
+                                    container.setAccentColor(if (tab.isIncognito) 0xFFC084FC.toInt() else 0xFF3584E4.toInt())
+                                    container.setRefreshing(tab.progress in 1..99 && tab.loadError == null)
                                     if (visible && tab.id == activeTab.id) {
                                         wv.onResume()
                                     } else if (fullscreenView == null) {
@@ -2270,5 +2301,185 @@ private fun isKnownVideoPage(url: String): Boolean {
         host.endsWith("soundcloud.com") && path.count { it == '/' } >= 2 -> true
         host.endsWith("reddit.com") && path.contains("/comments/") -> true
         else -> false
+    }
+}
+
+/**
+ * Lightweight, zero-dependency Chrome-style pull-to-refresh container wrapping a WebView.
+ * Activates only when the page is scrolled to the very top and the user drags downward
+ * with a single finger, keeping all normal scrolling, zooming, and video gestures untouched.
+ */
+private class PullToRefreshWebContainer(
+    context: Context,
+    val webView: WebView,
+    private val onRefresh: () -> Unit
+) : FrameLayout(context) {
+
+    private val density = context.resources.displayMetrics.density
+    private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
+    private val triggerDistancePx = 56f * density
+    private val maxPullPx = 92f * density
+    private val badgeSizePx = (40f * density).toInt()
+    private val restingTopPx = -badgeSizePx - (12f * density)
+
+    private var accentColor = 0xFF3584E4.toInt()
+    private var startX = 0f
+    private var startY = 0f
+    private var isDragging = false
+    private var currentPullPx = 0f
+    private var isRefreshing = false
+
+    private val arrowIcon = ImageView(context).apply {
+        setImageResource(android.R.drawable.ic_popup_sync)
+        setColorFilter(accentColor)
+        val pad = (9f * density).toInt()
+        setPadding(pad, pad, pad, pad)
+    }
+
+    private val spinner = ProgressBar(context).apply {
+        isIndeterminate = true
+        visibility = View.GONE
+        val pad = (9f * density).toInt()
+        setPadding(pad, pad, pad, pad)
+    }
+
+    private val badge = FrameLayout(context).apply {
+        background = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(0xFF24262B.toInt())
+            setStroke((1f * density).toInt(), 0xFF363A43.toInt())
+        }
+        elevation = 8f * density
+        addView(arrowIcon, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        addView(spinner, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        translationY = restingTopPx
+        visibility = View.INVISIBLE
+    }
+
+    init {
+        addView(webView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        val badgeLp = LayoutParams(badgeSizePx, badgeSizePx).apply {
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            topMargin = (8f * density).toInt()
+        }
+        addView(badge, badgeLp)
+    }
+
+    fun setAccentColor(color: Int) {
+        accentColor = color
+        arrowIcon.setColorFilter(color)
+        spinner.indeterminateTintList = android.content.res.ColorStateList.valueOf(color)
+    }
+
+    fun setRefreshing(refreshing: Boolean) {
+        if (!refreshing && isRefreshing) {
+            isRefreshing = false
+            hideBadge()
+        }
+    }
+
+    private fun canPullDown(): Boolean =
+        !isRefreshing && webView.scrollY == 0 && !webView.canScrollVertically(-1)
+
+    override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
+        if (ev.pointerCount > 1) {
+            isDragging = false
+            if (currentPullPx > 0f) hideBadge()
+            return false
+        }
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                startX = ev.x
+                startY = ev.y
+                isDragging = false
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (!canPullDown()) {
+                    isDragging = false
+                    return false
+                }
+                val dx = ev.x - startX
+                val dy = ev.y - startY
+                if (dy > touchSlop && dy > kotlin.math.abs(dx) * 1.3f) {
+                    isDragging = true
+                    return true
+                }
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                isDragging = false
+            }
+        }
+        return false
+    }
+
+    override fun onTouchEvent(ev: MotionEvent): Boolean {
+        if (!isDragging) return super.onTouchEvent(ev)
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_MOVE -> {
+                val dy = (ev.y - startY).coerceAtLeast(0f)
+                currentPullPx = (dy * 0.48f).coerceAtMost(maxPullPx)
+                val progress = (currentPullPx / triggerDistancePx).coerceIn(0f, 1f)
+                badge.animate().cancel()
+                badge.visibility = View.VISIBLE
+                badge.translationY = restingTopPx + currentPullPx
+                arrowIcon.visibility = View.VISIBLE
+                spinner.visibility = View.GONE
+                arrowIcon.rotation = progress * 360f
+                arrowIcon.alpha = 0.4f + (0.6f * progress)
+                return true
+            }
+            MotionEvent.ACTION_UP -> {
+                isDragging = false
+                if (currentPullPx >= triggerDistancePx) {
+                    triggerRefresh()
+                } else {
+                    hideBadge()
+                }
+                return true
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                isDragging = false
+                hideBadge()
+                return true
+            }
+        }
+        return super.onTouchEvent(ev)
+    }
+
+    private fun triggerRefresh() {
+        isRefreshing = true
+        currentPullPx = 0f
+        arrowIcon.visibility = View.GONE
+        spinner.visibility = View.VISIBLE
+        badge.visibility = View.VISIBLE
+        badge.animate()
+            .translationY(16f * density)
+            .setDuration(180L)
+            .setInterpolator(DecelerateInterpolator())
+            .start()
+        onRefresh()
+        // Safety fallback so indicator never gets stuck on slow or interrupted requests
+        postDelayed({
+            if (isRefreshing) {
+                isRefreshing = false
+                hideBadge()
+            }
+        }, 5000L)
+    }
+
+    private fun hideBadge() {
+        currentPullPx = 0f
+        badge.animate()
+            .translationY(restingTopPx)
+            .setDuration(200L)
+            .setInterpolator(DecelerateInterpolator())
+            .withEndAction {
+                if (!isRefreshing) {
+                    badge.visibility = View.INVISIBLE
+                    arrowIcon.visibility = View.VISIBLE
+                    spinner.visibility = View.GONE
+                }
+            }
+            .start()
     }
 }

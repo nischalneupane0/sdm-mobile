@@ -5,6 +5,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Intent
 import android.os.Build
+import android.os.Process
 import android.util.Log
 import androidx.core.app.Person
 import androidx.core.content.LocusIdCompat
@@ -21,6 +22,7 @@ import com.yausername.youtubedl_android.YoutubeDL
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
@@ -35,19 +37,29 @@ class SdmApp : Application() {
         // Allow parallel workers to reuse persistent HTTP/TLS Keep-Alive sockets
         System.setProperty("http.keepAlive", "true")
         System.setProperty("http.maxConnections", "48")
+
+        // Keep only theme/folder prefs synchronous so frame 1 renders with the exact palette.
+        // Everything involving disk I/O, JSON parsing, Binder IPC, or icon decoding runs off-thread
+        // so MainActivity appears immediately when the app icon is tapped.
         StoragePreferences.init(this)
-        CookieStore.init(this)
-        AdBlocker.init(this)
         DownloadRepository.init(this)
-        val qjs = File(applicationInfo.nativeLibraryDir, "libqjs.so")
-        if (qjs.exists()) {
-            qjsBinaryPath = qjs.absolutePath
-            Log.i(TAG, "Bundled QuickJS runtime ready at $qjsBinaryPath")
+
+        appScope.launch {
+            runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND) }
+            AdBlocker.init(this@SdmApp)
+            CookieStore.init(this@SdmApp)
+            val qjs = File(applicationInfo.nativeLibraryDir, "libqjs.so")
+            if (qjs.exists()) {
+                qjsBinaryPath = qjs.absolutePath
+                Log.i(TAG, "Bundled QuickJS runtime ready at $qjsBinaryPath")
+            }
+            ytDlpCacheDir = File(filesDir, "ytdlp_cache").apply { mkdirs() }.absolutePath
+            createNotificationChannels()
+            publishDirectShareShortcut()
+            // Brief yield so the UI thread paints frame 1 before heavy native binary init begins.
+            delay(250L)
+            initEngineSync()
         }
-        ytDlpCacheDir = File(filesDir, "ytdlp_cache").apply { mkdirs() }.absolutePath
-        createNotificationChannels()
-        publishDirectShareShortcut()
-        initEngine()
     }
 
     private fun publishDirectShareShortcut() {
@@ -77,18 +89,16 @@ class SdmApp : Application() {
         }
     }
 
-    private fun initEngine() {
-        appScope.launch {
-            try {
-                YoutubeDL.getInstance().init(this@SdmApp)
-                Aria2c.getInstance().init(this@SdmApp)
-                _engineReady.value = true
-                Log.i(TAG, "SDM engine initialized (yt-dlp + aria2c + native MediaMuxer)")
-                autoUpdateYtDlpIfNeeded()
-            } catch (e: Exception) {
-                Log.e(TAG, "Failed to initialize SDM engine", e)
-                _engineError.value = e.message ?: "Engine initialization failed"
-            }
+    private fun initEngineSync() {
+        try {
+            YoutubeDL.getInstance().init(this@SdmApp)
+            Aria2c.getInstance().init(this@SdmApp)
+            _engineReady.value = true
+            Log.i(TAG, "SDM engine initialized (yt-dlp + aria2c + native MediaMuxer)")
+            autoUpdateYtDlpIfNeeded()
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to initialize SDM engine", e)
+            _engineError.value = e.message ?: "Engine initialization failed"
         }
     }
 

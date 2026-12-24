@@ -12,6 +12,7 @@ import android.os.PowerManager
 import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -235,8 +236,6 @@ private fun SdmMainScreen(
         onExternalBrowserUrlConsumed()
     }
 
-    // 0 = All, 1 = Active, 2 = Completed, 3 = Paused / Stopped
-    var filterTab by remember { mutableIntStateOf(0) }
     var showStorageSettings by remember { mutableStateOf(false) }
     var showPlayerPicker by remember { mutableStateOf(false) }
     var showClearLoginsConfirm by remember { mutableStateOf(false) }
@@ -246,6 +245,9 @@ private fun SdmMainScreen(
     var deleteTarget by remember { mutableStateOf<DownloadTask?>(null) }
     var deleteSourceFile by remember { mutableStateOf(false) }
 
+    // 0 = All, 1 = Active, 2 = Completed, 3 = Paused / Stopped
+    var filterTab by remember { mutableIntStateOf(0) }
+
     // Video / File quality picker modal state
     var inspectUrl by remember { mutableStateOf<String?>(null) }
     var inspectIncognito by remember { mutableStateOf(false) }
@@ -254,6 +256,25 @@ private fun SdmMainScreen(
     var inspectInfo by remember { mutableStateOf<VideoInfo?>(null) }
     var retryNonce by remember { mutableIntStateOf(0) }
     var inspectForcePlaylist by remember { mutableStateOf(false) }
+
+    // Exiting from the Downloads tab should always go to the Home launcher / app drawer
+    // rather than returning to a previous app task (e.g., Mi Browser).
+    BackHandler(
+        enabled = mainTab == 0 &&
+            inspectUrl == null &&
+            !showStorageSettings &&
+            !showPlayerPicker &&
+            !showClearLoginsConfirm &&
+            !showMoreMenu &&
+            renameTarget == null &&
+            deleteTarget == null
+    ) {
+        val homeIntent = Intent(Intent.ACTION_MAIN).apply {
+            addCategory(Intent.CATEGORY_HOME)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching { context.startActivity(homeIntent) }
+    }
 
     // Sample aggregate download speed only while downloads are active (zero CPU when idle)
     val hasActiveDownloads = remember(tasks) {

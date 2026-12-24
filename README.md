@@ -1,12 +1,40 @@
-# SDM Mobile (Smart Download Manager for Android)
+<p align="center">
+  <img src="app/src/main/res/mipmap-xxxhdpi/ic_launcher.png" alt="SDM Mobile App Icon" width="96" height="96" />
+</p>
 
-[![Latest Release](https://img.shields.io/github/v/release/nischalneupane0/sdm-mobile?label=Download%20APK&color=3584e4&style=for-the-badge)](https://github.com/nischalneupane0/sdm-mobile/releases/latest)
+<h1 align="center">SDM Mobile (Smart Download Manager for Android)</h1>
+
+<p align="center">
+  <a href="https://github.com/nischalneupane0/sdm-mobile/releases/latest">
+    <img src="https://img.shields.io/github/v/release/nischalneupane0/sdm-mobile?label=Latest%20Release&color=3584e4&style=for-the-badge" alt="Latest Release" />
+  </a>
+  <a href="https://github.com/nischalneupane0/sdm-mobile/releases/latest/download/sdm-mobile-v1.2.2-arm64-v8a.apk">
+    <img src="https://img.shields.io/badge/Quick%20Download-arm64--v8a%20(21.8%20MB)-22c55e?style=for-the-badge&logo=android&logoColor=white" alt="Quick Download arm64-v8a APK" />
+  </a>
+  <a href="https://github.com/nischalneupane0/sdm-mobile/releases/latest/download/sdm-mobile-v1.2.2-armeabi-v7a.apk">
+    <img src="https://img.shields.io/badge/Download-armeabi--v7a%20(19.9%20MB)-64748b?style=for-the-badge&logo=android&logoColor=white" alt="Download armeabi-v7a APK" />
+  </a>
+</p>
 
 A fast, privacy-first **Kotlin + Jetpack Compose** Android download manager modeled after [SDM Desktop](https://github.com/nischalneupane0/sdm). Download **videos, playlists, music, apps (APKs), archives, PDFs, and embedded webpage videos** at full bandwidth straight from Android's Share Sheet or by pasting any link.
 
-## Download
+## Quick Download
 
-- **Latest Android APK**: [Download from GitHub Releases](https://github.com/nischalneupane0/sdm-mobile/releases/latest) (`sdm-mobile-v*.apk` + `SHA256SUMS`)
+<table>
+  <tr>
+    <td align="center" width="84">
+      <a href="https://github.com/nischalneupane0/sdm-mobile/releases/latest/download/sdm-mobile-v1.2.2-arm64-v8a.apk">
+        <img src="app/src/main/res/mipmap-xxxhdpi/ic_launcher.png" alt="SDM Mobile" width="64" height="64" />
+      </a>
+    </td>
+    <td>
+      <strong>SDM Mobile v1.2.2</strong><br/>
+      <a href="https://github.com/nischalneupane0/sdm-mobile/releases/latest/download/sdm-mobile-v1.2.2-arm64-v8a.apk"><strong>⬇ Quick Download APK (arm64-v8a, recommended)</strong></a> · ~21.8 MB<br/>
+      <a href="https://github.com/nischalneupane0/sdm-mobile/releases/latest/download/sdm-mobile-v1.2.2-armeabi-v7a.apk">Download APK (armeabi-v7a, older 32-bit phones)</a> · ~19.9 MB<br/>
+      <a href="https://github.com/nischalneupane0/sdm-mobile/releases/latest">All release files &amp; <code>SHA256SUMS</code></a>
+    </td>
+  </tr>
+</table>
 
 ## Features
 
